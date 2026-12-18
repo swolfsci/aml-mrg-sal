@@ -1,0 +1,17 @@
+# Clinical data and anything derived from individual patients never go into this repository.
+*.xlsx
+*.xls
+*.csv
+*.rds
+*.RData
+.Rhistory
+*.html
+*_files/
+*.docx
+*.pptx
+*.png
+*.pdf
+figures/
+Manuskript/figures/
+Manuskript/tables/
+.DS_Store

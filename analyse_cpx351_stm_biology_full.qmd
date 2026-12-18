@@ -1,0 +1,2410 @@
+---
+title: "Not all AML-MR are alike: STM-only AML-MR versus sAML/AML-MRC"
+subtitle: "Biology, remission and survival of AML-MR defined only by secondary-type mutations, compared with AML-MR arising from antecedent MDS/MDS-MPN or defined by MR cytogenetics"
+author: "Unglaub et al."
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    fig-dpi: 300
+    fig-width: 10
+    fig-height: 6
+    theme: flatly
+    self-contained: true
+  pdf:
+    toc: true
+    number-sections: true
+    fig-dpi: 300
+    fig-width: 10
+    fig-height: 6
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+knitr::opts_chunk$set(fig.align = "center")
+```
+
+::: {.callout-note collapse="true"}
+## Execution notes (read before rendering)
+
+This report reads a single curated source,
+`cpx351_final_merged_dataset_clean.xlsx` (448 patients). Therapy-related AML
+(n = 32) is excluded as a separate WHO/ICC 2022 category, giving the analytic
+cohort of 416. The analysis follows a biology-first narrative with dedicated
+sections for therapy outcomes, forest plots, formal CIR with Gray's test and
+Fine-Gray, the alloHCT block, and an expanded biology dive.
+
+**Group labels.** The two groups are coded `STM-only` and `sAML/AML-MRC`
+throughout. They correspond to **MRG-defined AML-MR** and **AML-MRC** in the
+ASH 2026 abstract. Earlier versions of this report called the comparator
+"in-label", a name inherited from the treatment-centred CPX-351 analysis.
+
+**Remission endpoints.** `cr_yn` is best CR at any time; `crc_ind` is composite
+CR (CR/CRi/CRh) after induction. They give different answers and are never
+interchangeable. RFS, CIR and post-relapse analyses use the CRc cohort only.
+
+**Missing mutation data.** Untested loci are counted as wild type in derived
+flags (spliceosome, chromatin/epigenetic, STM count). Per-gene frequencies in
+Section 7.1 use the tested denominator.
+
+**STM-only definition.** A patient is STM-only when the prior MR-gene curation
+`prev_AML_MR_MRgenes_only == 1` *and* the ontogeny is de novo. The newer
+`AML_MR_MRgenes_only` flag is present in the dataset but is intentionally not
+used in the classification.
+
+Column-name notes:
+
+- **Number of induction cycles** is taken from `induction_category`
+  (`single_induction` / `double_induction`). If a numeric cycle-count column
+  exists, swap it in at the chunk labelled `therapy-outcomes`.
+- The alloHCT time-to-event derivation (`time_to_allo`) uses
+  `alloHCT_date - date_dx`. It agrees exactly with the curated
+  `days_between_diagnosis_and_alloHCT` column for every transplanted patient,
+  and no transplant date falls after the OS time.
+
+New package dependencies beyond the prior QMD: none required. Forest plots are
+built from `summary()` extractions (no `broom`), and Fine-Gray uses
+`tidycmprsk::crr`. If `tidycmprsk::crr` + `tbl_regression` is unavailable in
+your environment, the cmprsk fallback is noted inline.
+:::
+
+# Rationale
+
+WHO 2022 and ICC 2022 added secondary-type mutations (STMs; ASXL1, BCOR, EZH2,
+SF3B1, SRSF2, STAG2, U2AF1, ZRSR2, and RUNX1 per ICC) as a defining criterion
+for AML with myelodysplasia-related changes (AML-MR). This created a subgroup of
+patients who are AML-MR only because of an STM: de novo AML with no
+MR-defining cytogenetics and no antecedent myeloid neoplasm (STM-only AML-MR).
+ELN 2022 classifies all of them as adverse risk.
+
+The classical routes into AML-MR are different: AML evolving from antecedent
+MDS or MDS/MPN (sAML), and AML with MR-defining cytogenetics (AML-MRC). Whether
+STM-only AML-MR behaves like these classical forms, or is a biologically and
+prognostically distinct entity that happens to share the AML-MR label, is the
+question this report addresses.
+
+| Group | Definition | Analytical role |
+|---|---|---|
+| STM-only AML-MR | De novo AML assigned to AML-MR solely by one or more STMs, without MR-defining cytogenetics or antecedent MDS/MDS-MPN | Group of interest |
+| sAML/AML-MRC | AML after antecedent MDS/MDS-MPN (with or without MR cytogenetics) and/or de novo AML with MR-defining cytogenetics, irrespective of STM status | Reference group |
+
+Therapy-related AML is excluded from both groups, as WHO 2022 and ICC 2022
+treat it as a separate category.
+
+The working hypothesis is that STM-only AML-MR is a distinct AML-MR subgroup,
+with a different co-mutational profile and more favourable remission and
+survival outcomes than sAML/AML-MRC. Induction treatment (CPX-351 or DA-based)
+is not the exposure of interest; it is included as an adjustment covariate and
+explored only in supplementary, stratified analyses. This study grew out of a
+treatment-centred analysis of CPX-351 versus DA-based induction, in which the
+survival difference between the disease groups proved larger and more robust
+than any treatment effect.
+
+# Methods
+
+## Data import and cleaning
+
+```{r}
+#| label: packages
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(readxl)
+  library(survival)
+  library(survminer)
+  library(gtsummary)
+  library(gt)
+  library(flextable)
+  library(cmprsk)
+  library(tidycmprsk)
+  library(ggsurvfit)
+  library(gridExtra)
+})
+
+colors_biology <- c("STM-only" = "#1B9E77", "sAML/AML-MRC" = "#D95F02")
+colors_trt <- c("DA-based" = "#7570B3", "CPX-351" = "#E7298A")
+colors_arm <- c(
+  "A_CPX_STM" = "#1B9E77",
+  "B_DA_STM" = "#66C2A5",
+  "C_CPX_MRC" = "#D95F02",
+  "D_DA_MRC" = "#FDB462"
+)
+```
+
+```{r}
+#| label: import
+# Single curated source: the manually merged final dataset, which already
+# contains the prior MR-gene curation (prev_AML_MR_MRgenes_only) used for the
+# STM-only definition. No join / cohort-ID filtering is needed.
+raw <- read_excel("cpx351_final_merged_dataset_clean.xlsx")
+
+cat("Final merged dataset:", nrow(raw), "patients,", ncol(raw), "columns\n")
+stopifnot(nrow(raw) == 448)
+```
+
+```{r}
+#| label: clean
+df <- raw %>%
+  select(-any_of(c("...1", "...2"))) %>%
+  rename(
+    id            = SUBJID,
+    date_dx       = date_initdiagn_DD_MM_YYYY,
+    regimen       = treatment_regimen,
+    da_like       = X7_3_like,
+    cpx_like      = treatment_CPX_351_like,
+    os_stat       = OS_stat_0_alive_1_deceased,
+    os_time       = OS_time_months,
+    rfs_stat      = RFS_stat_0_no_event_1_event,
+    rfs_time      = RFS_time_months,
+    age           = age_initdiagn_years,
+    blasts        = bone_marrow_blasts_percent,
+    cr            = complete_remission,
+    karyotype     = karyotpye,
+    alloHCT       = allo_HCT,
+    alloHCT_date  = allo_HCT_date,
+    alloHCT2_date = second_allo_HCT_Date,
+    remission_post_ind = Remission_status_after_Induction,
+    prev_MR       = prev_AML_MR_MRgenes_only
+  )
+
+# Preserve original exclusion logic: remove confirmed CEBPA bZIP-inframe+
+# cases without dropping rows where CEBPA/bZIP status is missing. (In the
+# cleaned merged dataset these have already been removed upstream, so this
+# now matches 0 rows; the step is retained for provenance.)
+excl_bzip <- df %>%
+  filter(CEBPA == 1, CEBPA_bZIP_inframe == 1)
+
+df <- df %>%
+  anti_join(excl_bzip, by = "id")
+
+# Therapy-related AML is a separate diagnostic category in WHO 2022 / ICC 2022
+# (AML post cytotoxic therapy), not AML-MR. tAML is therefore excluded from
+# both the STM-only group and the sAML/AML-MRC group, so that the latter
+# qualifies strictly through MR-defining cytogenetics and/or antecedent
+# MDS / MDS-MPN.
+excl_taml <- df %>% filter(AML_ontogeny == "tAML")
+
+df <- df %>%
+  anti_join(excl_taml, by = "id")
+
+cat("Excluded CEBPA bZIP-inframe+:", nrow(excl_bzip), "patients\n")
+cat("Excluded therapy-related AML (tAML):", nrow(excl_taml), "patients\n")
+cat("Final cohort:", nrow(df), "patients\n")
+stopifnot(nrow(df) == 416)
+```
+
+## Variable derivation
+
+```{r}
+#| label: derive-variables
+mrc_cg_cols <- c(
+  "CGCX", "CGDEL5", "CGM5", "CGDEL7", "CGM7",
+  "CGDEL11q", "CGDEL12p", "CGM13",
+  "CGDEL17p", "CGISO17q", "CGIDIC_Xq13"
+)
+
+stm_who <- c("ASXL1", "BCOR", "EZH2", "SF3B1", "SRSF2", "STAG2", "U2AF1", "ZRSR2")
+stm_icc <- c(stm_who, "RUNX1")
+
+df <- df %>%
+  mutate(
+    across(all_of(c(stm_icc, "NPM1", "FLT3_ITD", "FLT3_TKD", "IDH1", "IDH2", "TP53")),
+           as.numeric),
+
+    treatment = factor(
+      case_when(cpx_like == 1 ~ "CPX-351", da_like == 1 ~ "DA-based"),
+      levels = c("DA-based", "CPX-351")
+    ),
+
+    # if_any() returns NA when a field is NA and none is "Y". This happens when
+    # CGCX is blank and no other MRC field is "Y"; the karyotype strings of
+    # those patients show no MRC aberration (sole trisomies), so NA means
+    # "no MRC aberration recorded" and is set to FALSE.
+    has_mrc_cg = replace_na(if_any(all_of(mrc_cg_cols), ~ . == "Y"), FALSE),
+
+    # STM-only status is defined by the prior MR-gene curation
+    # (prev_AML_MR_MRgenes_only) together with de novo ontogeny. The newer
+    # AML_MR_MRgenes_only flag is intentionally not used.
+    is_stm_only = (prev_MR == 1) & (AML_ontogeny == "de novo"),
+
+    disease_group = factor(
+      ifelse(is_stm_only, "STM-only", "sAML/AML-MRC"),
+      levels = c("STM-only", "sAML/AML-MRC")
+    ),
+    biology_ref = relevel(disease_group, ref = "sAML/AML-MRC"),
+
+    biology_detail = factor(
+      case_when(
+        is_stm_only ~ "STM-only de novo",
+        AML_ontogeny == "sAML" ~ "sAML (antecedent MDS/MDS-MPN)",
+        has_mrc_cg ~ "de novo AML-MRC (MR cytogenetics)",
+        TRUE ~ "sAML/AML-MRC, no qualifying criterion recorded"
+      ),
+      levels = c(
+        "STM-only de novo",
+        "de novo AML-MRC (MR cytogenetics)",
+        "sAML (antecedent MDS/MDS-MPN)",
+        "sAML/AML-MRC, no qualifying criterion recorded"
+      )
+    ),
+
+    study_arm = factor(case_when(
+      treatment == "CPX-351"  & disease_group == "STM-only" ~ "A_CPX_STM",
+      treatment == "DA-based" & disease_group == "STM-only" ~ "B_DA_STM",
+      treatment == "CPX-351"  & disease_group == "sAML/AML-MRC" ~ "C_CPX_MRC",
+      treatment == "DA-based" & disease_group == "sAML/AML-MRC" ~ "D_DA_MRC"
+    ), levels = c("A_CPX_STM", "B_DA_STM", "C_CPX_MRC", "D_DA_MRC")),
+
+    age_group = factor(ifelse(age >= 60, ">=60", "<60"), levels = c("<60", ">=60")),
+
+    n_stm = rowSums(across(all_of(stm_icc), ~ . == 1), na.rm = TRUE),
+    n_stm_tested = rowSums(across(all_of(stm_icc), ~ !is.na(.)), na.rm = TRUE),
+    n_stm_cat = factor(case_when(
+      n_stm == 0 ~ "0",
+      n_stm == 1 ~ "1",
+      n_stm >= 2 ~ ">=2"
+    ), levels = c("0", "1", ">=2")),
+    n_stm_cat_binary = factor(ifelse(n_stm >= 2, ">=2", "0-1"),
+                              levels = c("0-1", ">=2")),
+
+    n_stm_who = rowSums(across(all_of(stm_who), ~ . == 1), na.rm = TRUE),
+    runx1_only = (RUNX1 == 1 & n_stm_who == 0),
+
+    has_spliceosome = replace_na(as.integer(
+      SF3B1 == 1 | SRSF2 == 1 | U2AF1 == 1 | ZRSR2 == 1
+    ), 0L),
+    has_chromatin_epi = replace_na(as.integer(
+      ASXL1 == 1 | EZH2 == 1 | BCOR == 1
+    ), 0L),
+    has_targetable = replace_na(as.integer(
+      FLT3_ITD == 1 | FLT3_TKD == 1 | IDH1 == 1 | IDH2 == 1
+    ), 0L),
+    has_flt3 = replace_na(as.integer(FLT3_ITD == 1 | FLT3_TKD == 1), 0L),
+    has_idh = replace_na(as.integer(IDH1 == 1 | IDH2 == 1), 0L),
+
+    # MRC aberrations take precedence over CGNK, so a patient whose dominant
+    # clone is normal but who carries an MRC aberration (e.g. a minor del(5q)
+    # clone) is not coded as normal karyotype.
+    karyotype_cat = factor(case_when(
+      has_mrc_cg  ~ "MRC_cytogenetics",
+      CGNK == "Y" ~ "normal",
+      TRUE        ~ "abnormal_non_MRC"
+    ), levels = c("normal", "abnormal_non_MRC", "MRC_cytogenetics")),
+
+    year_dx = as.numeric(format(date_dx, "%Y")),
+    # Binary era split at the WHO/ICC-2022 reclassification boundary. The
+    # earlier <2020 stratum is too sparse on its own (28 CR vs 1 non-CR) and
+    # caused quasi-separation in the CR logistic model; merging it into the
+    # pre-2022 group removes the instability while keeping a secular-trend
+    # adjustment. Era is a confounder here, not an interpreted effect.
+    diagnosis_era = factor(case_when(
+      year_dx <= 2022 ~ "<=2022",
+      year_dx > 2022  ~ ">2022"
+    ), levels = c("<=2022", ">2022")),
+
+    ecog_bin = factor(ifelse(ECOG_PS >= 2, ">=2", "0-1"),
+                      levels = c("0-1", ">=2")),
+
+    lindsley_class = factor(case_when(
+      TP53 == 1                                     ~ "TP53-mutated",
+      has_spliceosome == 1 | has_chromatin_epi == 1 ~ "secondary-type",
+      TRUE                                          ~ "de-novo-type"
+    ), levels = c("secondary-type", "TP53-mutated", "de-novo-type")),
+
+    induction_cat = factor(induction_category,
+                           levels = c("single_induction", "double_induction")),
+
+    remission_grp = factor(case_when(
+      remission_post_ind %in% c("CR", "CRh", "CRi")            ~ "CR/CRi/CRh",
+      remission_post_ind == "MLFS"                             ~ "MLFS",
+      remission_post_ind %in% c("good Resp", "mod Resp", "PR") ~ "Partial response",
+      remission_post_ind == "refractory"                       ~ "Refractory",
+      remission_post_ind == "dead"                             ~ "Death during induction",
+      remission_post_ind == "Relapse"                          ~ "Early relapse"
+    ), levels = c(
+      "CR/CRi/CRh", "MLFS", "Partial response",
+      "Refractory", "Death during induction", "Early relapse"
+    )),
+
+    # TWO DISTINCT REMISSION ENDPOINTS - do not interchange:
+    #   cr_yn   = best CR at any point (complete_remission == "Y")
+    #   crc_ind = composite CR after INDUCTION (CR / CRi / CRh)
+    # They differ materially (best CR ~86%/71%, CRc ~57%/45%) and give
+    # different adjusted effect sizes, so every CR result must state which.
+    cr_yn = (cr == "Y"),
+    crc_ind = remission_post_ind %in% c("CR", "CRi", "CRh"),
+    crc_assessed = !is.na(remission_post_ind),
+    allo_yn = (alloHCT == "Y"),
+    time_to_allo = as.numeric(difftime(alloHCT_date, date_dx, units = "days")) / 30.4375,
+    # tAML is excluded upstream, so it is not kept as an empty level.
+    AML_ontogeny = factor(AML_ontogeny, levels = c("de novo", "sAML"))
+  ) %>%
+  mutate(
+    # Qualifying route into sAML/AML-MRC. Every non-STM-only patient is placed
+    # in sAML/AML-MRC, so a patient with neither antecedent MDS/MDS-MPN nor a
+    # recorded MRC flag is kept visible as "none recorded" instead of being
+    # silently counted as MR cytogenetics.
+    mrc_route = case_when(
+      disease_group == "STM-only"           ~ NA_character_,
+      AML_ontogeny == "sAML" & has_mrc_cg   ~ "both",
+      AML_ontogeny == "sAML"                ~ "sAML only",
+      has_mrc_cg                            ~ "MRC only",
+      TRUE                                  ~ "none recorded"
+    )
+  )
+
+df_stm <- df %>% filter(disease_group == "STM-only") %>% droplevels()
+df_mrc <- df %>% filter(disease_group == "sAML/AML-MRC") %>% droplevels()
+
+no_criterion <- df_mrc %>% filter(mrc_route == "none recorded")
+if (nrow(no_criterion) > 0) {
+  cat("\nNOTE:", nrow(no_criterion), "sAML/AML-MRC patient(s) without a recorded qualifying",
+      "criterion (not sAML, no MRC flag, not STM-only):",
+      paste(no_criterion$id, collapse = ", "), "\n")
+}
+
+cat("Biology group sizes:\n")
+print(table(df$disease_group))
+cat("\nBiology group by treatment:\n")
+print(table(df$disease_group, df$treatment))
+cat("\nDetailed biological strata:\n")
+print(table(df$biology_detail, df$treatment))
+stopifnot(sum(table(df$study_arm)) == nrow(df))
+```
+
+## CR cohort for relapse and CIR analyses
+
+The relapse-free survival and competing-risk (CIR) sections operate on patients
+who achieved CR. The cohort is constructed once here so the OS/RFS section and
+the CIR section share an identical denominator and event coding.
+
+```{r}
+#| label: cr-cohort
+# Post-remission cohort = composite CR after induction (CRc). RFS is defined
+# only in these patients. A best-CR cohort is built solely to document, in the
+# RFS sensitivity chunk, what the invalid denominator would have shown.
+df_cr <- df %>%
+  filter(crc_ind) %>%
+  mutate(
+    biology_ref = relevel(disease_group, ref = "sAML/AML-MRC"),
+    # 0 = censored in remission, 1 = relapse, 2 = death in remission (NRM)
+    cr_event = case_when(
+      relapse_1 == "Y"                ~ 1L,
+      relapse_1 == "N" & os_stat == 1 ~ 2L,
+      relapse_1 == "N" & os_stat == 0 ~ 0L
+    )
+  )
+
+stopifnot("relapse_1 must classify all CR patients" = sum(is.na(df_cr$cr_event)) == 0)
+
+# Parallel best-CR cohort, used only for the RFS sensitivity analysis.
+df_cr_best <- df %>%
+  filter(cr_yn) %>%
+  mutate(biology_ref = relevel(disease_group, ref = "sAML/AML-MRC"))
+
+cat("Post-induction CRc cohort (primary):", nrow(df_cr), "patients\n")
+cat("Best-CR cohort (sensitivity):      ", nrow(df_cr_best), "patients\n\n")
+cat("CRc patients by biology and treatment:\n")
+print(table(df_cr$disease_group, df_cr$treatment))
+cat("\nCompeting-risk event distribution among CR patients:\n")
+print(table(df_cr$disease_group, df_cr$cr_event,
+            dnn = c("Biology group", "Event (0=censor, 1=relapse, 2=NRM)")))
+```
+
+## Helper functions
+
+```{r}
+#| label: helper-functions
+#| include: false
+fmt_p <- function(p) {
+  case_when(
+    is.na(p) ~ NA_character_,
+    p < 0.001 ~ "<0.001",
+    TRUE ~ sprintf("%.3f", p)
+  )
+}
+
+fmt_num <- function(x, digits = 2) {
+  ifelse(is.na(x), NA_character_, sprintf(paste0("%.", digits, "f"), x))
+}
+
+extract_hr <- function(model, term, analysis, contrast = NULL) {
+  s <- summary(model)
+  if (!term %in% rownames(s$conf.int)) {
+    return(tibble(
+      Analysis = analysis, Contrast = coalesce(contrast, term),
+      HR = NA_real_, CI_lower = NA_real_, CI_upper = NA_real_, p = NA_real_,
+      `HR (95% CI)` = NA_character_, `p-value` = NA_character_,
+      N = model$n, Events = model$nevent
+    ))
+  }
+  tibble(
+    Analysis = analysis, Contrast = coalesce(contrast, term),
+    HR = unname(s$conf.int[term, "exp(coef)"]),
+    CI_lower = unname(s$conf.int[term, "lower .95"]),
+    CI_upper = unname(s$conf.int[term, "upper .95"]),
+    p = unname(s$coefficients[term, "Pr(>|z|)"]),
+    `HR (95% CI)` = paste0(fmt_num(HR), " (", fmt_num(CI_lower), "-", fmt_num(CI_upper), ")"),
+    `p-value` = fmt_p(p), N = model$n, Events = model$nevent
+  )
+}
+
+extract_or <- function(model, term, analysis, contrast = NULL) {
+  s <- summary(model)$coefficients
+  if (!term %in% rownames(s)) {
+    return(tibble(
+      Analysis = analysis, Contrast = coalesce(contrast, term),
+      OR = NA_real_, CI_lower = NA_real_, CI_upper = NA_real_, p = NA_real_,
+      `OR (95% CI)` = NA_character_, `p-value` = NA_character_, N = stats::nobs(model)
+    ))
+  }
+  beta <- unname(coef(model)[term]); se <- unname(s[term, "Std. Error"])
+  or <- exp(beta); lower <- exp(beta - 1.96 * se); upper <- exp(beta + 1.96 * se)
+  p <- unname(s[term, "Pr(>|z|)"])
+  tibble(
+    Analysis = analysis, Contrast = coalesce(contrast, term),
+    OR = or, CI_lower = lower, CI_upper = upper, p = p,
+    `OR (95% CI)` = paste0(fmt_num(OR), " (", fmt_num(CI_lower), "-", fmt_num(CI_upper), ")"),
+    `p-value` = fmt_p(p), N = stats::nobs(model)
+  )
+}
+
+run_biology_os_model <- function(data, analysis) {
+  d <- data %>%
+    mutate(biology_ref = relevel(disease_group, ref = "sAML/AML-MRC")) %>%
+    droplevels()
+  if (n_distinct(d$disease_group) < 2 || sum(d$os_stat == 1, na.rm = TRUE) < 5) {
+    return(tibble(
+      Analysis = analysis, Contrast = "STM-only vs sAML/AML-MRC",
+      HR = NA_real_, CI_lower = NA_real_, CI_upper = NA_real_, p = NA_real_,
+      `HR (95% CI)` = NA_character_, `p-value` = NA_character_,
+      N = nrow(d), Events = sum(d$os_stat == 1, na.rm = TRUE)
+    ))
+  }
+  model <- coxph(
+    Surv(os_time, os_stat) ~ biology_ref + treatment + age + sex +
+      ecog_bin + TP53 + diagnosis_era,
+    data = d
+  )
+  extract_hr(model, "biology_refSTM-only", analysis, "STM-only vs sAML/AML-MRC")
+}
+
+run_biology_os_within_treatment <- function(data, trt_label) {
+  d <- data %>% filter(treatment == trt_label) %>% droplevels()
+  model <- coxph(
+    Surv(os_time, os_stat) ~ disease_group + age + sex +
+      ecog_bin + TP53 + diagnosis_era,
+    data = d
+  )
+  extract_hr(model, "disease_groupsAML/AML-MRC",
+             paste0("Biology contrast within ", trt_label),
+             "sAML/AML-MRC vs STM-only")
+}
+
+run_treatment_os_within_biology <- function(data, biology_label) {
+  d <- data %>% filter(disease_group == biology_label) %>% droplevels()
+  model <- coxph(
+    Surv(os_time, os_stat) ~ treatment + age + sex +
+      ecog_bin + TP53 + diagnosis_era,
+    data = d
+  )
+  extract_hr(model, "treatmentCPX-351",
+             paste0("Treatment contrast within ", biology_label),
+             "CPX-351 vs DA-based")
+}
+
+# ---- Forest-plot utilities (no broom dependency) -------------------------
+
+# Term label map; unmatched terms fall through to their raw name.
+term_map <- c(
+  "biology_refSTM-only"            = "STM-only vs sAML/AML-MRC",
+  "disease_groupsAML/AML-MRC"          = "sAML/AML-MRC vs STM-only",
+  "treatmentCPX-351"               = "CPX-351 vs DA-based",
+  "age"                            = "Age (per year)",
+  "sexmale"                        = "Male sex",
+  "sexm"                           = "Male sex",
+  "sexw"                           = "Female sex",
+  "sexf"                           = "Female sex",
+  "ecog_bin>=2"                    = "ECOG >=2 (vs 0-1)",
+  "TP53"                           = "TP53 mutation",
+  "n_stm_cat_binary>=2"            = ">=2 STMs (vs 0-1)",
+  "diagnosis_era>2022"             = "Era >2022 (vs <=2022)",
+  "karyotype_catabnormal_non_MRC"  = "Abnormal non-MRC karyotype",
+  "karyotype_catMRC_cytogenetics"  = "MRC cytogenetics"
+)
+
+relabel <- function(x, mapping = term_map) {
+  out <- mapping[x]
+  out[is.na(out)] <- x[is.na(out)]
+  unname(out)
+}
+
+# Extract all (non-intercept) terms from a coxph or glm model as a tidy tibble
+# with exponentiated estimates and 95% CIs.
+tidy_for_forest <- function(model) {
+  if (inherits(model, "coxph")) {
+    s <- summary(model)
+    terms <- rownames(s$conf.int)
+    tibble(
+      term      = terms,
+      estimate  = s$conf.int[terms, "exp(coef)"],
+      conf.low  = s$conf.int[terms, "lower .95"],
+      conf.high = s$conf.int[terms, "upper .95"],
+      p.value   = s$coefficients[terms, "Pr(>|z|)"]
+    )
+  } else {
+    s <- summary(model)$coefficients
+    terms <- setdiff(rownames(s), "(Intercept)")
+    beta <- coef(model)[terms]; se <- s[terms, "Std. Error"]
+    tibble(
+      term      = terms,
+      estimate  = exp(beta),
+      conf.low  = exp(beta - 1.96 * se),
+      conf.high = exp(beta + 1.96 * se),
+      p.value   = s[terms, "Pr(>|z|)"]
+    )
+  }
+}
+
+forest_plot <- function(model, title, effect = c("HR", "OR"),
+                        accent = "#1B9E77") {
+  effect <- match.arg(effect)
+  td <- tidy_for_forest(model) %>%
+    # Drop terms whose estimate/CI are non-finite or collapse to zero. These
+    # arise from (quasi-)separation in nuisance covariates (e.g. a diagnosis
+    # era with a near-perfect outcome split) and cannot be drawn on a log axis;
+    # the full model table still reports them.
+    filter(is.finite(estimate), estimate > 0,
+           is.finite(conf.low), conf.low > 0, is.finite(conf.high)) %>%
+    mutate(
+      label = relabel(term),
+      sig   = ifelse(!is.na(p.value) & p.value < 0.05, "p < 0.05", "n.s."),
+      lab_txt = paste0(fmt_num(estimate), " (", fmt_num(conf.low),
+                       "-", fmt_num(conf.high), ")")
+    )
+  td$label <- factor(td$label, levels = rev(td$label))
+  xmax <- max(td$conf.high[is.finite(td$conf.high)], na.rm = TRUE)
+  ggplot(td, aes(x = estimate, y = label)) +
+    geom_vline(xintercept = 1, linetype = "dashed", color = "grey55") +
+    geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.18,
+                   color = "grey35") +
+    geom_point(aes(color = sig), size = 2.8) +
+    geom_text(aes(label = lab_txt), hjust = 0, nudge_x = 0.04,
+              size = 3, color = "grey20") +
+    scale_x_log10(expand = expansion(mult = c(0.05, 0.45))) +
+    scale_color_manual(values = c("p < 0.05" = accent, "n.s." = "grey50")) +
+    labs(title = title, x = paste0(effect, " (95% CI, log scale)"),
+         y = NULL, color = NULL) +
+    theme_bw(base_size = 12) +
+    theme(legend.position = "bottom",
+          panel.grid.minor.x = element_blank())
+}
+
+# ---- Inline-text helpers: numbers quoted in prose are computed, never typed --
+p_txt <- function(p) ifelse(p < 0.001, "p < 0.001", paste0("p = ", sprintf("%.3f", p)))
+
+hr_txt <- function(model, term = "biology_refSTM-only") {
+  e <- extract_hr(model, term, "", "")
+  paste0("HR ", e$`HR (95% CI)`, ", ", p_txt(e$p))
+}
+
+med_txt <- function(fit) {
+  m <- summary(fit)$table[, "median"]
+  paste(ifelse(is.na(m), "not reached", sprintf("%.1f", m)), collapse = " vs ")
+}
+
+# Crude rate of a Y/N (or factor) variable across biology groups, with a test.
+crude_rate_table <- function(data, var, var_label) {
+  data %>%
+    filter(!is.na(.data[[var]])) %>%
+    count(disease_group, .data[[var]], name = "N") %>%
+    group_by(disease_group) %>%
+    mutate(pct = round(100 * N / sum(N), 1)) %>%
+    ungroup() %>%
+    mutate(Variable = var_label)
+}
+```
+
+# Cohort construction
+
+```{r}
+#| label: cohort-flow
+#| tbl-cap: "Cohort counts for the biology-first analysis"
+cohort_counts <- tibble(
+  Step = c(
+    "Merged curated dataset",
+    "Excluded confirmed CEBPA bZIP-inframe+",
+    "Excluded therapy-related AML (separate WHO/ICC category)",
+    "Final analytic cohort",
+    "STM-only AML-MR",
+    "sAML/AML-MRC (antecedent MDS/MDS-MPN and/or MR cytogenetics)"
+  ),
+  N = c(nrow(raw), nrow(excl_bzip), nrow(excl_taml),
+        nrow(df), nrow(df_stm), nrow(df_mrc))
+)
+
+cohort_counts %>%
+  gt() %>%
+  cols_label(Step = "Cohort step", N = "N") %>%
+  tab_header(title = "Cohort construction")
+```
+
+```{r}
+#| label: cohort-consort
+#| fig-cap: "Cohort overview. The analytic cohort splits into STM-only AML-MR and sAML/AML-MRC; the Venn diagram shows how sAML/AML-MRC patients qualify (antecedent MDS/MDS-MPN, MR cytogenetics, or both). Also exported to figures/cohort_consort_venn.png and .pdf."
+#| fig-width: 10
+#| fig-height: 9.8
+# ---- CONSORT-style cohort overview with the sAML / MR-cytogenetics overlap ----
+n_raw  <- nrow(raw); n_taml <- nrow(excl_taml); n_bzip <- nrow(excl_bzip)
+n_all  <- nrow(df);  n_stm  <- nrow(df_stm);    n_mrc  <- nrow(df_mrc)
+trt_txt <- function(d) sprintf("DA-based %d  |  CPX-351 %d",
+                               sum(d$treatment == "DA-based"), sum(d$treatment == "CPX-351"))
+
+# Venn regions inside sAML/AML-MRC (sAML takes precedence over MR cytogenetics
+# elsewhere in the report; here the overlap is shown explicitly).
+vr <- df_mrc %>%
+  mutate(region = mrc_route) %>%
+  group_by(region) %>%
+  summarise(n = n(), mrg = 100 * mean(n_stm > 0), .groups = "drop")
+v  <- setNames(vr$n, vr$region); vm <- setNames(vr$mrg, vr$region)
+n_none <- sum(df_mrc$mrc_route == "none recorded")
+nA <- v[["sAML only"]] + v[["both"]]; nB <- v[["MRC only"]] + v[["both"]]; nAB <- v[["both"]]
+
+# Area-proportional circles: solve the centre distance whose lens area = overlap.
+rA <- sqrt(nA / pi); rB <- sqrt(nB / pi)
+lens <- function(d) rA^2 * acos((d^2 + rA^2 - rB^2) / (2 * d * rA)) +
+  rB^2 * acos((d^2 + rB^2 - rA^2) / (2 * d * rB)) -
+  0.5 * sqrt((-d + rA + rB) * (d + rA - rB) * (d - rA + rB) * (d + rA + rB)) - nAB
+dd <- uniroot(lens, c(abs(rA - rB) + 1e-6, rA + rB - 1e-6))$root
+sc <- 15 / rA                         # scale so the larger circle has radius 15
+vx <- 72; vy <- 27                    # centre of the Venn on the canvas
+cxA <- vx - dd * sc / 2; cxB <- vx + dd * sc / 2; RA <- rA * sc; RB <- rB * sc
+circle <- function(x0, y0, r) tibble(x = x0 + r * cos(seq(0, 2 * pi, length.out = 400)),
+                                     y = y0 + r * sin(seq(0, 2 * pi, length.out = 400)))
+reg_lab <- function(k) sprintf("n = %d (%.0f%%)\nMRG+ %.0f%%", v[[k]], 100 * v[[k]] / n_mrc, vm[[k]])
+
+col_stm <- "#1B9E77"; col_mrc <- "#D95F02"; col_saml <- "#D95F02"; col_cyto <- "#7570B3"
+box <- function(x, y, w, h, label, border = "grey30", size = 3.6, face = "plain")
+  list(annotate("rect", xmin = x - w / 2, xmax = x + w / 2, ymin = y - h / 2, ymax = y + h / 2,
+                fill = "white", colour = border, linewidth = 0.8),
+       annotate("text", x = x, y = y, label = label, size = size, lineheight = 0.95, fontface = face))
+arr <- function(x, y, xend, yend) annotate("segment", x = x, y = y, xend = xend, yend = yend,
+  linewidth = 0.6, colour = "grey30", arrow = arrow(length = unit(0.18, "cm"), type = "closed"))
+seg <- function(x, y, xend, yend) annotate("segment", x = x, y = y, xend = xend, yend = yend,
+  linewidth = 0.6, colour = "grey30")
+
+excl_txt <- paste0("Excluded (n = ", n_taml + n_bzip, ")\n",
+                   "Therapy-related AML: ", n_taml, "\n(separate category, WHO 2022)",
+                   if (n_bzip > 0) paste0("\nCEBPA bZIP in-frame: ", n_bzip) else "")
+
+consort_plot <- ggplot() +
+  # level 1: dataset -> exclusions -> analytic cohort
+  box(50, 96, 50, 7, sprintf("AML-MR, intensive induction, myeloid NGS panel\nSAL registry, n = %d", n_raw)) +
+  seg(50, 92.5, 50, 79) + seg(50, 86, 70, 86) + arr(70, 86, 71, 86) +
+  box(85, 86, 28, 9, excl_txt, size = 3.3) +
+  box(50, 75.5, 30, 7, sprintf("Analytic cohort\nn = %d", n_all), face = "bold") +
+  # level 2: split
+  seg(50, 72, 50, 68) + seg(22, 68, 72, 68) + arr(22, 68, 22, 64.5) + arr(72, 68, 72, 64.5) +
+  box(22, 58, 38, 13, sprintf("STM-only AML-MR (MRG-defined)\nde novo, MR gene mutation(s) only\nn = %d (%.0f%%)\n%s",
+                              n_stm, 100 * n_stm / n_all, trt_txt(df_stm)), border = col_stm, size = 3.6) +
+  box(72, 58, 40, 13, sprintf("sAML/AML-MRC\nantecedent MDS/MDS-MPN and/or MR cytogenetics\nn = %d (%.0f%%)\n%s",
+                              n_mrc, 100 * n_mrc / n_all, trt_txt(df_mrc)), border = col_mrc, size = 3.6) +
+  # level 3: Venn under sAML/AML-MRC
+  arr(72, 51.5, 72, vy + max(RA, RB) + 1) +
+  annotate("text", x = 73.5, y = (51.5 + vy + max(RA, RB)) / 2, label = "by qualifying route", hjust = 0, size = 3.2, fontface = "italic", colour = "grey35") +
+  geom_polygon(data = circle(cxA, vy, RA), aes(x, y), fill = col_saml, alpha = 0.30, colour = col_saml, linewidth = 0.9) +
+  geom_polygon(data = circle(cxB, vy, RB), aes(x, y), fill = col_cyto, alpha = 0.30, colour = col_cyto, linewidth = 0.9) +
+  annotate("text", x = cxA - RA * 0.42, y = vy, label = reg_lab("sAML only"), size = 3.5, lineheight = 0.95) +
+  annotate("text", x = (cxA + RA + cxB - RB) / 2, y = vy, label = reg_lab("both"), size = 3.1, lineheight = 0.95, fontface = "bold") +
+  annotate("text", x = cxB + RB * 0.45, y = vy, label = reg_lab("MRC only"), size = 3.5, lineheight = 0.95) +
+  annotate("text", x = cxA - RA * 0.15, y = vy - max(RA, RB) - 2, label = sprintf("Antecedent MDS/MDS-MPN\n(sAML), n = %d", nA),
+           colour = col_saml, fontface = "bold", size = 3.5, vjust = 1, lineheight = 0.95) +
+  annotate("text", x = cxB + RB * 0.25, y = vy - max(RA, RB) - 2, label = sprintf("MR-defining\ncytogenetics, n = %d", nB),
+           colour = col_cyto, fontface = "bold", size = 3.5, vjust = 1, lineheight = 0.95) +
+  coord_equal(xlim = c(0, 100), ylim = c(3, 100), clip = "off") +
+  theme_void() +
+  labs(caption = paste(c("Venn areas proportional to patient numbers; percentages refer to sAML/AML-MRC.",
+                         "MRG+ = at least one MR gene mutation (ICC 2022, incl. RUNX1).",
+                         if (n_none > 0) sprintf("%d sAML/AML-MRC patient(s) without a recorded qualifying criterion are not shown in the Venn.", n_none)),
+                       collapse = "\n")) +
+  theme(plot.caption = element_text(hjust = 0.5, colour = "grey35", size = 9),
+        plot.margin = margin(10, 10, 10, 10),
+        plot.background = element_rect(fill = "white", colour = NA))
+
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/cohort_consort_venn.png", consort_plot, width = 10, height = 9.8, dpi = 300)
+ggsave("figures/cohort_consort_venn.pdf", consort_plot, width = 10, height = 9.8)
+consort_plot
+```
+
+```{r}
+#| label: mrc-composition
+#| tbl-cap: "Route into the sAML/AML-MRC group"
+df_mrc %>%
+  mutate(route = recode(mrc_route,
+                        "both"          = "Antecedent MDS/MDS-MPN (+/- MR cytogenetics)",
+                        "sAML only"     = "Antecedent MDS/MDS-MPN (+/- MR cytogenetics)",
+                        "MRC only"      = "MR cytogenetics only (de novo)",
+                        "none recorded" = "No qualifying criterion recorded")) %>%
+  count(route, name = "N") %>%
+  mutate(`%` = round(100 * N / sum(N), 1)) %>%
+  gt() %>%
+  tab_header(title = "Composition of the sAML/AML-MRC group")
+```
+
+```{r}
+#| label: median-followup
+#| tbl-cap: "Median follow-up (reverse Kaplan-Meier)"
+# Reverse KM: censoring indicator is inverted so that the "event" is being
+# censored alive. This is the standard potential-follow-up estimator.
+rev_km <- survfit(Surv(os_time, 1 - os_stat) ~ 1, data = df)
+q <- quantile(rev_km, probs = c(0.25, 0.75))
+
+fu_tbl <- tibble(
+  Metric = c("Median follow-up (months)", "IQR (months)",
+             "Range of observed OS time (months)",
+             "Patients alive at last contact", "Deaths"),
+  Value = c(
+    sprintf("%.1f", unname(summary(rev_km)$table["median"])),
+    sprintf("%.1f - %.1f", unname(q$quantile[1]), unname(q$quantile[2])),
+    sprintf("%.1f - %.1f", min(df$os_time, na.rm = TRUE), max(df$os_time, na.rm = TRUE)),
+    as.character(sum(df$os_stat == 0)),
+    as.character(sum(df$os_stat == 1))
+  )
+)
+
+fu_tbl %>% gt() %>% tab_header(title = "Follow-up")
+```
+
+# 1. Differential outcome by disease biology: OS and RFS
+
+This is the headline result. STM-only AML-MR is contrasted against sAML/AML-MRC
+for overall survival (from diagnosis) and relapse-free survival
+(from CR). Because the contrast is biological rather than randomised, all
+estimates are interpreted as adjusted prognostic associations, not causal
+effects of a diagnostic label.
+
+## 1.1 Overall survival
+
+```{r}
+#| label: os-biology-km
+#| fig-cap: "Overall survival by biological group"
+#| fig-height: 7
+fit_os_biology <- survfit(Surv(os_time, os_stat) ~ disease_group, data = df)
+
+cat("Median OS by biological group:\n")
+print(surv_median(fit_os_biology))
+cat("\nOne- and two-year OS by biological group:\n")
+print(summary(fit_os_biology, times = c(12, 24)))
+
+ggsurvplot(
+  fit_os_biology, data = df,
+  pval = TRUE, pval.method = TRUE, conf.int = TRUE,
+  risk.table = TRUE, risk.table.height = 0.25, surv.median.line = "hv",
+  palette = unname(colors_biology[levels(df$disease_group)]),
+  legend.labs = levels(df$disease_group), legend.title = "Biology group",
+  xlab = "Time from diagnosis (months)", ylab = "Overall survival probability",
+  title = "Overall survival: STM-only AML-MR versus sAML/AML-MRC",
+  ggtheme = theme_bw(base_size = 13)
+)
+```
+
+```{r}
+#| label: os-biology-cox
+#| tbl-cap: "Cox regression for OS with biological group as the main exposure"
+cox_os_bio_unadj <- coxph(Surv(os_time, os_stat) ~ biology_ref, data = df)
+
+cox_os_bio_trt <- coxph(Surv(os_time, os_stat) ~ biology_ref + treatment, data = df)
+
+cox_os_bio_adj <- coxph(
+  Surv(os_time, os_stat) ~ biology_ref + treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = df
+)
+
+cox_os_bio_ext <- coxph(
+  Surv(os_time, os_stat) ~ biology_ref + treatment + age + sex +
+    ecog_bin + TP53 + n_stm_cat_binary + karyotype_cat + diagnosis_era,
+  data = df
+)
+
+tbl_stack(
+  list(
+    tbl_regression(cox_os_bio_unadj, exponentiate = TRUE,
+                   label = list(biology_ref ~ "STM-only vs sAML/AML-MRC")),
+    tbl_regression(cox_os_bio_trt, exponentiate = TRUE,
+                   label = list(biology_ref ~ "STM-only vs sAML/AML-MRC",
+                                treatment ~ "Treatment")),
+    tbl_regression(cox_os_bio_adj, exponentiate = TRUE,
+                   label = list(biology_ref ~ "STM-only vs sAML/AML-MRC",
+                                treatment ~ "Treatment", age ~ "Age, years",
+                                sex ~ "Sex", ecog_bin ~ "ECOG PS",
+                                TP53 ~ "TP53 mutation",
+                                diagnosis_era ~ "Diagnosis era")),
+    tbl_regression(cox_os_bio_ext, exponentiate = TRUE,
+                   label = list(biology_ref ~ "STM-only vs sAML/AML-MRC",
+                                treatment ~ "Treatment", age ~ "Age, years",
+                                sex ~ "Sex", ecog_bin ~ "ECOG PS",
+                                TP53 ~ "TP53 mutation",
+                                n_stm_cat_binary ~ "No. STMs",
+                                karyotype_cat ~ "Karyotype category",
+                                diagnosis_era ~ "Diagnosis era"))
+  ),
+  group_header = c(
+    "Unadjusted", "Treatment-adjusted", "Primary adjusted model",
+    "Extended model (mutation count + karyotype)"
+  )
+) %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+```{r}
+#| label: os-biology-summary-table
+#| tbl-cap: "Summary of the OS biology contrast across model specifications"
+os_biology_summary <- bind_rows(
+  extract_hr(cox_os_bio_unadj, "biology_refSTM-only", "Unadjusted", "STM-only vs sAML/AML-MRC"),
+  extract_hr(cox_os_bio_trt,   "biology_refSTM-only", "Treatment-adjusted", "STM-only vs sAML/AML-MRC"),
+  extract_hr(cox_os_bio_adj,   "biology_refSTM-only", "Primary adjusted", "STM-only vs sAML/AML-MRC"),
+  extract_hr(cox_os_bio_ext,   "biology_refSTM-only", "Extended adjusted", "STM-only vs sAML/AML-MRC")
+)
+
+os_biology_summary %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "OS association for STM-only biology")
+```
+
+## 1.2 Relapse-free survival (among patients achieving CRc after induction)
+
+```{r}
+#| label: rfs-biology-km
+#| fig-cap: "Relapse-free survival by biological group among patients achieving CRc after induction"
+#| fig-height: 7
+fit_rfs_biology <- survfit(Surv(rfs_time, rfs_stat) ~ disease_group, data = df_cr)
+
+cat("Median RFS by biological group:\n")
+print(surv_median(fit_rfs_biology))
+
+ggsurvplot(
+  fit_rfs_biology, data = df_cr,
+  pval = TRUE, pval.method = TRUE, conf.int = TRUE,
+  risk.table = TRUE, risk.table.height = 0.25, surv.median.line = "hv",
+  palette = unname(colors_biology[levels(df$disease_group)]),
+  legend.labs = levels(df$disease_group), legend.title = "Biology group",
+  xlab = "Time from CR (months)", ylab = "Relapse-free survival probability",
+  title = "RFS after CRc: STM-only AML-MR versus sAML/AML-MRC",
+  ggtheme = theme_bw(base_size = 13)
+)
+```
+
+```{r}
+#| label: rfs-biology-cox
+#| tbl-cap: "Cox regression for RFS among patients achieving CRc after induction"
+cox_rfs_bio_adj <- coxph(
+  Surv(rfs_time, rfs_stat) ~ biology_ref + treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = df_cr
+)
+
+tbl_regression(cox_rfs_bio_adj, exponentiate = TRUE,
+  label = list(biology_ref ~ "STM-only vs sAML/AML-MRC", treatment ~ "Treatment",
+               age ~ "Age, years", sex ~ "Sex", ecog_bin ~ "ECOG PS",
+               TP53 ~ "TP53 mutation", diagnosis_era ~ "Diagnosis era")) %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+```{r}
+#| label: rfs-cohort-sensitivity
+#| tbl-cap: "RFS contrast under the two remission-cohort definitions"
+# The RFS result is sensitive to how the post-remission cohort is defined.
+# Both definitions are reported side by side so the dependence is explicit.
+rfs_sens <- map_dfr(
+  list("CRc after induction (primary)" = df_cr,
+       "Best CR at any time (sensitivity)" = df_cr_best),
+  function(d) {
+    f  <- survfit(Surv(rfs_time, rfs_stat) ~ disease_group, data = d)
+    med <- summary(f)$table[, "median"]
+    sd  <- survdiff(Surv(rfs_time, rfs_stat) ~ disease_group, data = d)
+    tibble(
+      N = nrow(d),
+      `Median RFS, STM-only` = ifelse(is.na(med[1]), "not reached", sprintf("%.1f", med[1])),
+      `Median RFS, sAML/AML-MRC` = ifelse(is.na(med[2]), "not reached", sprintf("%.1f", med[2])),
+      `Log-rank p` = fmt_p(1 - pchisq(sd$chisq, length(sd$n) - 1))
+    )
+  },
+  .id = "Cohort definition"
+)
+
+rfs_sens %>% gt() %>%
+  tab_header(title = "RFS by remission-cohort definition",
+             subtitle = "Best-CR row shown only to document the effect of the invalid denominator")
+```
+
+::: {.callout-important}
+## RFS is defined only in patients achieving CR after induction
+The post-induction CRc cohort is the correct — and only valid — denominator for
+RFS, and is used throughout this report. The best-CR row is shown solely to
+document the consequence of the wrong denominator: adding 125 later/salvage
+remissions, whose remission clock does not start at induction, abolishes the
+contrast. Earlier drafts of this report used the best-CR cohort for RFS; those
+RFS numbers were incorrect and are superseded by the CRc results.
+:::
+
+::: {.callout-tip}
+## Interpretation
+With sAML/AML-MRC as reference, STM-only AML-MR shows longer OS in the
+unadjusted analysis and remains favourable after adjustment for treatment, age,
+sex, ECOG PS, TP53, and diagnosis era. The extended model additionally
+conditioning on STM count and karyotype should be read cautiously, because MR
+cytogenetics are partly definitional for sAML/AML-MRC and so risk
+over-adjusting the very contrast of interest.
+:::
+
+## 1.3 Where does the survival difference arise? Landmark OS
+
+An OS advantage can arise in different phases of the disease course: early
+(death during induction), in remission (relapse), or after relapse (salvage).
+To test the first, OS is re-estimated as a landmark analysis among patients
+still alive at 3 months, i.e. after the induction / early-response window. If
+the landmark HR is close to the full-cohort HR, early deaths are not what
+separates the groups; if it moves to the null, the divergence was front-loaded
+in the induction phase.
+
+```{r}
+#| label: landmark-os
+#| fig-cap: "Landmark overall survival among patients alive at 3 months from diagnosis"
+#| fig-height: 7
+lm_time <- 3  # months (~90 days): end of the induction / early-response window
+
+df_lm <- df %>%
+  filter(!is.na(os_time), os_time > lm_time) %>%
+  mutate(os_time_lm = os_time - lm_time,
+         biology_ref = relevel(disease_group, ref = "sAML/AML-MRC")) %>%
+  droplevels()
+
+n_early_deaths <- sum(df$os_time <= lm_time & df$os_stat == 1, na.rm = TRUE)
+
+cat("Alive at the", lm_time, "month landmark:", nrow(df_lm), "of", nrow(df), "\n")
+cat("(excluded as deaths before the landmark: ", n_early_deaths, ")\n", sep = "")
+cat("\nMedian OS measured from the landmark:\n")
+print(surv_median(survfit(Surv(os_time_lm, os_stat) ~ disease_group, data = df_lm)))
+
+fit_lm <- survfit(Surv(os_time_lm, os_stat) ~ disease_group, data = df_lm)
+ggsurvplot(
+  fit_lm, data = df_lm,
+  pval = TRUE, pval.method = TRUE, conf.int = TRUE,
+  risk.table = TRUE, risk.table.height = 0.25, surv.median.line = "hv",
+  palette = unname(colors_biology[levels(df$disease_group)]),
+  legend.labs = levels(df$disease_group), legend.title = "Biology group",
+  xlab = "Time from 3-month landmark (months)",
+  ylab = "Overall survival probability",
+  title = "Landmark OS among 3-month survivors",
+  ggtheme = theme_bw(base_size = 13)
+)
+```
+
+```{r}
+#| label: landmark-os-cox
+#| tbl-cap: "Adjusted OS from the 3-month landmark, compared with the full-cohort OS"
+cox_lm <- coxph(
+  Surv(os_time_lm, os_stat) ~ biology_ref + treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = df_lm
+)
+
+bind_rows(
+  extract_hr(cox_os_bio_adj, "biology_refSTM-only",
+             "Full-cohort OS (from diagnosis)", "STM-only vs sAML/AML-MRC"),
+  extract_hr(cox_lm, "biology_refSTM-only",
+             "Landmark OS (>=3-month survivors)", "STM-only vs sAML/AML-MRC")
+) %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "OS contrast: full cohort vs 3-month landmark")
+```
+
+::: {.callout-note}
+The landmark estimate (`r hr_txt(cox_lm)`) is essentially unchanged from the
+full-cohort estimate (`r hr_txt(cox_os_bio_adj)`). Only `r n_early_deaths` of
+`r nrow(df)` patients die within three months, so early induction mortality,
+although more common in the sAML/AML-MRC group, is not the principal driver of
+the OS gap. The separation accrues after the induction window: through fewer
+relapses after CRc (Section 1.2 and Section 5) and longer survival after
+relapse (next section).
+:::
+
+## 1.4 Post-relapse survival
+
+Among patients who achieved CR after induction and then relapsed, survival after
+relapse is compared between biology groups. With no recorded relapse date, the
+relapse-to-death interval is approximated as `os_time - rfs_time` (RFS being
+measured from CR). This approximation overestimates the true interval by the
+diagnosis-to-CR time (median ~2 months). That offset is of similar magnitude in
+both groups and is therefore unlikely to fully explain the observed difference,
+but residual bias cannot be excluded. The analysis is exploratory and should be
+read as hypothesis-generating rather than as a quantitative estimate of
+post-relapse survival.
+
+```{r}
+#| label: post-relapse-os
+#| fig-cap: "Approximate post-relapse survival among relapsed CR patients"
+#| fig-height: 7
+# Restricted to the post-induction CRc cohort: rfs_time is the remission clock
+# for those patients, so os_time - rfs_time reconstructs the post-relapse
+# interval only within that denominator.
+df_relapse <- df %>%
+  filter(crc_ind, relapse_1 == "Y") %>%
+  mutate(
+    post_relapse_time = os_time - rfs_time,
+    biology_ref = relevel(disease_group, ref = "sAML/AML-MRC")
+  ) %>%
+  filter(!is.na(post_relapse_time), post_relapse_time >= 0) %>%
+  droplevels()
+
+cat("Relapsed CRc patients analysed:", nrow(df_relapse),
+    "(excluded for negative reconstructed interval:",
+    sum(with(df %>% filter(crc_ind, relapse_1 == "Y"), (os_time - rfs_time) < 0),
+        na.rm = TRUE), ")\n")
+print(table(df_relapse$disease_group))
+cat("\nMedian post-relapse survival (months, approximate):\n")
+print(surv_median(survfit(Surv(post_relapse_time, os_stat) ~ disease_group,
+                          data = df_relapse)))
+
+fit_pr <- survfit(Surv(post_relapse_time, os_stat) ~ disease_group, data = df_relapse)
+ggsurvplot(
+  fit_pr, data = df_relapse,
+  pval = TRUE, pval.method = TRUE, conf.int = TRUE,
+  risk.table = TRUE, risk.table.height = 0.25, surv.median.line = "hv",
+  palette = unname(colors_biology[levels(df$disease_group)]),
+  legend.labs = levels(df$disease_group), legend.title = "Biology group",
+  xlab = "Time from relapse (months, approximate)",
+  ylab = "Survival probability",
+  title = "Post-relapse survival among relapsed CR patients",
+  ggtheme = theme_bw(base_size = 13)
+)
+```
+
+```{r}
+#| label: post-relapse-cox
+#| tbl-cap: "Age-adjusted post-relapse survival (exploratory; small sample)"
+cox_pr <- coxph(
+  Surv(post_relapse_time, os_stat) ~ biology_ref + age,
+  data = df_relapse
+)
+
+extract_hr(cox_pr, "biology_refSTM-only",
+           "Post-relapse survival (age-adjusted)", "STM-only vs sAML/AML-MRC") %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "Post-relapse survival association")
+```
+
+::: {.callout-note}
+This analysis is exploratory and limited by the number of relapses
+(`r nrow(df_relapse)` patients). The model is deliberately parsimonious
+(biology group + age) to avoid overfitting. A post-relapse survival advantage
+for STM-only would explain the residual OS separation that RFS — which stops at
+relapse — cannot capture.
+:::
+
+# 2. Baseline characteristics (Table 1)
+
+```{r}
+#| label: table1-demographics
+#| tbl-cap: "Demographic and clinical characteristics by biological group"
+df %>%
+  select(
+    disease_group, age, age_group, sex, ECOG_PS, ecog_bin, ELNRisk22,
+    treatment, AML_ontogeny, biology_detail, diagnosis_era,
+    blasts, karyotype_cat, has_mrc_cg
+  ) %>%
+  tbl_summary(
+    by = disease_group,
+    statistic = list(all_continuous() ~ "{median} ({p25}, {p75})",
+                     all_categorical() ~ "{n} ({p}%)"),
+    missing = "ifany",
+    label = list(
+      age ~ "Age at diagnosis, years", age_group ~ "Age group", sex ~ "Sex",
+      ECOG_PS ~ "ECOG performance status", ecog_bin ~ "ECOG PS grouped",
+      ELNRisk22 ~ "ELN 2022 risk", treatment ~ "Induction treatment",
+      AML_ontogeny ~ "AML ontogeny", biology_detail ~ "Detailed biology stratum",
+      diagnosis_era ~ "Diagnosis era", blasts ~ "Bone marrow blasts, %",
+      karyotype_cat ~ "Karyotype category", has_mrc_cg ~ "MRC cytogenetics"
+    )
+  ) %>%
+  add_p() %>%
+  add_overall() %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+# 3. Therapy outcomes
+
+This section compares the two biology groups on the clinical levers of
+induction therapy: complete remission, induction response distribution, the
+number of induction cycles, and allogeneic transplantation in first remission.
+These are crude (unadjusted) comparisons; the adjusted CR model and forest plot
+follow in Section 4.
+
+```{r}
+#| label: therapy-outcomes
+#| tbl-cap: "Therapy outcomes by biological group"
+# NOTE: induction_cat (single/double) is used as the cycle-count proxy.
+# If a numeric induction-cycle column exists in the source data, substitute it.
+df %>%
+  select(disease_group, cr, remission_grp, induction_cat,
+         alloHCT, allo_HCT_in_CR1) %>%
+  tbl_summary(
+    by = disease_group,
+    statistic = list(all_categorical() ~ "{n} ({p}%)"),
+    missing = "ifany",
+    label = list(
+      cr ~ "Best CR (any time)",
+      remission_grp ~ "Response after induction (CR/CRi/CRh = CRc)",
+      induction_cat ~ "Induction cycles (single vs double)",
+      alloHCT ~ "Allogeneic HCT (ever)",
+      allo_HCT_in_CR1 ~ "Allogeneic HCT in CR1"
+    )
+  ) %>%
+  add_p() %>%
+  add_overall() %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+```{r}
+#| label: therapy-outcomes-plot
+#| fig-cap: "Crude CRc after induction, best CR, double induction, and HCT-in-CR1 rates by biological group"
+#| fig-height: 5
+therapy_rates <- bind_rows(
+  df %>% filter(crc_assessed) %>% transmute(
+    Metric = "CRc after induction",
+    disease_group,
+    hit = crc_ind),
+  df %>% transmute(
+    Metric = "Best CR (any time)",
+    disease_group,
+    hit = cr_yn) %>%
+    filter(!is.na(hit)),
+  df %>% transmute(
+    Metric = "Double induction",
+    disease_group,
+    hit = induction_cat == "double_induction") %>%
+    filter(!is.na(hit)),
+  df %>% transmute(
+    Metric = "HCT in CR1",
+    disease_group,
+    hit = allo_HCT_in_CR1 %in% c("Y", 1, "1", TRUE)) %>%
+    filter(!is.na(hit))
+) %>%
+  group_by(Metric, disease_group) %>%
+  summarise(pct = 100 * mean(hit), n = sum(hit), total = n(), .groups = "drop")
+
+ggplot(therapy_rates, aes(x = Metric, y = pct, fill = disease_group)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(aes(label = paste0(n, "/", total)),
+            position = position_dodge(width = 0.8), vjust = -0.4, size = 3) +
+  scale_fill_manual(values = colors_biology) +
+  scale_y_continuous(limits = c(0, 100), expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Therapy outcomes by biological group",
+       x = NULL, y = "Patients (%)", fill = "Biology group") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+::: {.callout-note}
+The HCT-in-CR1 rate is shown here descriptively. Because transplant access is
+strongly confounded by age, fitness, and donor availability, the formal
+transplant analyses (rates, cumulative incidence, and transplant-censored /
+time-dependent outcomes) are in Section 6.
+:::
+
+# 4. Multivariable analysis and forest plots
+
+The primary multivariable models estimate the adjusted association of STM-only
+biology with remission (odds ratios for best CR and for CRc after induction)
+and OS (hazard ratio). RFS is presented as a supplementary forest plot. The
+logistic and Cox models share one covariate set: treatment, age, sex, ECOG PS,
+TP53, and diagnosis era. The Fine-Gray model (Section 5, 38 relapse events) and
+the post-relapse model (Section 1.4) use reduced covariate sets because they
+have fewer events.
+
+## 4.1 Complete remission (logistic regression)
+
+```{r}
+#| label: cr-multivariable
+#| tbl-cap: "Logistic regression for CR with biological group as the main exposure"
+glm_cr_bio_adj <- glm(
+  cr_yn ~ biology_ref + treatment + age + sex + ecog_bin + TP53 + diagnosis_era,
+  data = df, family = binomial
+)
+
+# Same specification for the post-induction CRc endpoint. The two endpoints do
+# NOT give the same answer, so both are fitted and reported explicitly.
+glm_crc_bio_adj <- glm(
+  crc_ind ~ biology_ref + treatment + age + sex + ecog_bin + TP53 + diagnosis_era,
+  data = df %>% filter(crc_assessed), family = binomial
+)
+
+cr_labels <- list(
+  biology_ref ~ "STM-only vs sAML/AML-MRC", treatment ~ "Treatment",
+  age ~ "Age, years", sex ~ "Sex", ecog_bin ~ "ECOG PS",
+  TP53 ~ "TP53 mutation", diagnosis_era ~ "Diagnosis era"
+)
+
+tbl_merge(
+  list(
+    tbl_regression(glm_cr_bio_adj, exponentiate = TRUE, label = cr_labels) %>%
+      bold_p(t = 0.05) %>% bold_labels(),
+    tbl_regression(glm_crc_bio_adj, exponentiate = TRUE, label = cr_labels) %>%
+      bold_p(t = 0.05) %>% bold_labels()
+  ),
+  tab_spanner = c("**Best CR (ever)**", "**CRc after induction**")
+)
+```
+
+::: {.callout-warning}
+## Best CR and CRc are different endpoints with different answers
+STM-only biology is an independent predictor of **best CR**, but the same model
+for **CRc after induction** is attenuated and does not reach significance. An
+odds ratio quoted for "CRc" must come from the CRc column, not the best-CR
+column.
+:::
+
+### Abstract covariate set, with and without TP53
+
+The models below use exactly the covariates named in the abstract (induction
+therapy, age, sex, ECOG; no diagnosis era), fitted once with and once without
+TP53. TP53 mutations are concentrated in sAML/AML-MRC
+(`r sprintf("%.1f%% vs %.1f%% in STM-only", 100 * mean(df_mrc$TP53 == 1, na.rm = TRUE), 100 * mean(df_stm$TP53 == 1, na.rm = TRUE))`) and strongly
+reduce the odds of remission, so adjusting for TP53 removes part of the
+biological difference between the groups. Both versions are shown so the effect
+of that choice is explicit.
+
+```{r}
+#| label: cr-forest-tp53
+#| fig-cap: "Adjusted odds ratios for CRc after induction and best CR, with and without TP53 in the model. Filled points = p < 0.05."
+#| fig-width: 11
+#| fig-height: 5.6
+# Remission models with the abstract's covariate set (no diagnosis era), each
+# fitted with and without TP53. Age is scaled per 10 years for readability.
+cr_dat <- df %>%
+  mutate(age10 = age / 10,
+         sex = factor(sex, levels = c("f", "m")),
+         TP53 = as.numeric(TP53 == 1))
+
+fit_cr_model <- function(outcome, data, with_tp53) {
+  f <- as.formula(paste(outcome, "~ biology_ref + ecog_bin + age10 + sex + treatment",
+                        if (with_tp53) "+ TP53" else ""))
+  glm(f, data = data, family = binomial)
+}
+
+cr_models <- list(
+  list(endpoint = "CRc after induction", tp53 = TRUE,  m = fit_cr_model("crc_ind", cr_dat %>% filter(crc_assessed), TRUE)),
+  list(endpoint = "CRc after induction", tp53 = FALSE, m = fit_cr_model("crc_ind", cr_dat %>% filter(crc_assessed), FALSE)),
+  list(endpoint = "Best CR (any time)",  tp53 = TRUE,  m = fit_cr_model("cr_yn",   cr_dat, TRUE)),
+  list(endpoint = "Best CR (any time)",  tp53 = FALSE, m = fit_cr_model("cr_yn",   cr_dat, FALSE))
+)
+
+term_labels <- c(
+  "biology_refSTM-only" = "STM-only vs sAML/AML-MRC",
+  "ecog_bin>=2"         = "ECOG 2+ vs 0-1",
+  "age10"               = "Age (per 10 years)",
+  "sexm"                = "Male vs female",
+  "treatmentCPX-351"    = "CPX-351 vs DA-based",
+  "TP53"                = "TP53 mutated vs wild type"
+)
+
+cr_or <- map_dfr(cr_models, function(x) {
+  tidy_for_forest(x$m) %>%
+    mutate(endpoint = x$endpoint,
+           model = ifelse(x$tp53, "With TP53", "Without TP53"),
+           n = stats::nobs(x$m), events = sum(x$m$y))
+}) %>%
+  mutate(label = factor(term_labels[term], levels = rev(term_labels)),
+         model = factor(model, levels = c("With TP53", "Without TP53")),
+         sig = p.value < 0.05,
+         endpoint = factor(endpoint, levels = c("CRc after induction", "Best CR (any time)")))
+
+facet_lab <- cr_or %>% distinct(endpoint, n, events) %>% group_by(endpoint) %>%
+  summarise(lab = sprintf("%s\n(n = %d, %d in remission)", first(endpoint), first(n), first(events)), .groups = "drop")
+cr_or <- cr_or %>% left_join(facet_lab, by = "endpoint") %>%
+  mutate(lab = factor(lab, levels = facet_lab$lab[order(facet_lab$endpoint)]))
+
+col_model <- c("With TP53" = "#2B4C7E", "Without TP53" = "#8E6BB8")
+dodge <- position_dodge(width = 0.55, reverse = TRUE)
+bio <- cr_or %>% filter(term == "biology_refSTM-only") %>%
+  mutate(txt = sprintf("%.2f (%.2f-%.2f)", estimate, conf.low, conf.high))
+
+p_cr_forest <- ggplot(cr_or, aes(estimate, label, colour = model)) +
+  geom_vline(xintercept = 1, colour = "grey60", linewidth = 0.4) +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0, linewidth = 0.6,
+                position = dodge, orientation = "y") +
+  geom_point(aes(shape = sig), size = 2.6, stroke = 0.9, fill = "white", position = dodge) +
+  geom_text(data = bio, aes(x = conf.high, label = txt, group = model), position = dodge,
+            hjust = -0.12, size = 3.1, colour = "grey20", show.legend = FALSE) +
+  facet_wrap(~ lab, nrow = 1) +
+  scale_x_log10(breaks = c(0.1, 0.2, 0.5, 1, 2, 5), labels = c("0.1", "0.2", "0.5", "1", "2", "5")) +
+  coord_cartesian(xlim = c(0.1, 14), clip = "off") +
+  scale_colour_manual(values = col_model, name = NULL) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 21), labels = c(`TRUE` = "p < 0.05", `FALSE` = "n.s."),
+                     name = NULL, breaks = c("TRUE", "FALSE")) +
+  labs(x = "Adjusted odds ratio for remission (95% CI, log scale); OR > 1 = higher odds of remission", y = NULL,
+       caption = paste("Logistic regression; covariates: biology group, ECOG, age, sex, induction therapy, and TP53 where shown.",
+                       "CRc = CR/CRi/CRh after induction (patients with an induction response assessment); best CR = CR at any time.",
+                       "Filled points = p < 0.05; values printed for the biology group.", sep = "\n")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", legend.justification = "left",
+        plot.title.position = "plot", plot.caption.position = "plot",
+        plot.caption = element_text(hjust = 0, colour = "grey35", size = 9),
+        strip.text = element_text(face = "bold", hjust = 0),
+        panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_line(colour = "grey90", linewidth = 0.3),
+        panel.spacing.x = unit(1.4, "lines"),
+        plot.background = element_rect(fill = "white", colour = NA))
+
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/remission_forest_tp53.png", p_cr_forest, width = 11, height = 5.6, dpi = 300)
+ggsave("figures/remission_forest_tp53.pdf", p_cr_forest, width = 11, height = 5.6)
+p_cr_forest
+```
+
+```{r}
+#| label: cr-forest-tp53-table
+#| tbl-cap: "Adjusted odds ratios (95% CI) for all terms in the four remission models"
+cr_or_table <- cr_or %>%
+  transmute(Term = label, col = paste(endpoint, model, sep = " | "),
+            val = sprintf("%.2f (%.2f-%.2f)%s", estimate, conf.low, conf.high,
+                          ifelse(p.value < 0.001, ", p<0.001", sprintf(", p=%.3f", p.value)))) %>%
+  pivot_wider(names_from = col, values_from = val) %>%
+  arrange(desc(Term)) %>%
+  mutate(across(-Term, ~ replace_na(.x, "-")))
+
+cr_or_table %>%
+  gt() %>%
+  tab_header(title = "Remission models: abstract covariate set, with and without TP53") %>%
+  tab_spanner_delim(delim = " | ")
+```
+
+## 4.2 Forest plots: CR and OS
+
+```{r}
+#| label: forest-cr
+#| fig-cap: "Forest plot of adjusted odds ratios for best CR (any time). Not the CRc endpoint."
+#| fig-height: 5
+forest_plot(glm_cr_bio_adj, "Adjusted odds ratios for best CR (any time)",
+            effect = "OR", accent = "#1B9E77")
+```
+
+```{r}
+#| label: forest-os
+#| fig-cap: "Forest plot of adjusted hazard ratios for overall survival"
+#| fig-height: 5
+forest_plot(cox_os_bio_adj, "Adjusted hazard ratios for OS",
+            effect = "HR", accent = "#D95F02")
+```
+
+## 4.3 Supplementary forest plot: RFS
+
+```{r}
+#| label: forest-rfs
+#| fig-cap: "(Supplementary) Forest plot of adjusted hazard ratios for RFS among patients achieving CRc after induction"
+#| fig-height: 5
+forest_plot(cox_rfs_bio_adj, "Adjusted hazard ratios for RFS (CRc after induction)",
+            effect = "HR", accent = "#7570B3")
+```
+
+## 4.4 Survival models: abstract covariate set, with and without TP53, and with alloHCT as a time-dependent covariate
+
+OS and RFS after CRc, each modelled with the abstract's covariates (induction
+therapy, age, sex, ECOG; no diagnosis era), once with and once without TP53.
+Each is then refitted with allogeneic HCT as a time-dependent covariate: a
+patient contributes untransplanted time until the transplant date and
+transplanted time afterwards. Unlike censoring at transplant, this keeps all
+events and all follow-up and avoids both immortal-time bias and informative
+censoring.
+
+```{r}
+#| label: surv-forest-tp53
+#| fig-cap: "Adjusted hazard ratios for OS and RFS after CRc, with and without TP53; right column with alloHCT as a time-dependent covariate. Filled points = p < 0.05."
+#| fig-width: 11
+#| fig-height: 9
+# Survival models with the abstract's covariate set (no diagnosis era), each
+# fitted with and without TP53, and each also with allogeneic HCT as a
+# time-dependent covariate (Mantel-Byar / tmerge): a patient contributes
+# untransplanted time until the transplant date and transplanted time after it.
+surv_dat <- df %>%
+  mutate(.id = row_number(), age10 = age / 10, sex = factor(sex, levels = c("f", "m")),
+         TP53 = as.numeric(TP53 == 1),
+         hct_os = ifelse(allo_yn & !is.na(time_to_allo) & time_to_allo > 0 & time_to_allo < os_time,
+                         time_to_allo, NA_real_))
+
+# RFS runs from CR, but HCT is dated from diagnosis and no CR date is recorded.
+# The diagnosis-to-CR interval is recovered as OS - RFS where both end on the
+# same date (no relapse) and it is plausible (0 < d < time to HCT); otherwise
+# the median of those values is imputed. Only HCT in CR1 can precede relapse.
+rfs_dat <- df_cr %>%
+  mutate(.id = row_number(), age10 = age / 10, sex = factor(sex, levels = c("f", "m")),
+         TP53 = as.numeric(TP53 == 1),
+         d = os_time - rfs_time,
+         same_end = (rfs_stat == 0 & os_stat == 0) | cr_event == 2)
+d_median <- with(rfs_dat, median(d[same_end & d > 0 & d < 6]))
+rfs_dat <- rfs_dat %>%
+  mutate(d_exact = same_end & !is.na(time_to_allo) & d > 0 & d < time_to_allo,
+         d_use = ifelse(d_exact, d, d_median),
+         hct_cr = ifelse(allo_HCT_in_CR1 == "Y" & !is.na(time_to_allo), time_to_allo - d_use, NA_real_),
+         hct_rfs = ifelse(!is.na(hct_cr) & hct_cr > 0 & hct_cr < rfs_time, hct_cr, NA_real_))
+
+os_td  <- tmerge(surv_dat, surv_dat, id = .id, ev = event(os_time, os_stat),  transplant = tdc(hct_os))
+rfs_td <- tmerge(rfs_dat,  rfs_dat,  id = .id, ev = event(rfs_time, rfs_stat), transplant = tdc(hct_rfs))
+
+base_rhs <- "biology_ref + ecog_bin + age10 + sex + treatment"
+# Patients with complete covariates (the models drop the few with missing ECOG).
+cc_n <- function(d) sum(complete.cases(d[, c("biology_ref", "ecog_bin", "age10", "sex", "treatment", "TP53")]))
+fit_model <- function(lhs, data, with_tp53, td) {
+  rhs <- paste(c(base_rhs, if (td) "transplant", if (with_tp53) "TP53"), collapse = " + ")
+  coxph(as.formula(paste(lhs, "~", rhs)), data = data)
+}
+
+surv_specs <- tribble(
+  ~endpoint,                        ~lhs,                          ~data,       ~td,   ~n_pat,          ~event_word,
+  "OS",                             "Surv(os_time, os_stat)",      "surv_dat",  FALSE, cc_n(surv_dat),   "deaths",
+  "OS, alloHCT time-dependent",     "Surv(tstart, tstop, ev)",     "os_td",     TRUE,  cc_n(surv_dat),   "deaths",
+  "RFS after CRc",                  "Surv(rfs_time, rfs_stat)",    "rfs_dat",   FALSE, cc_n(rfs_dat),    "events",
+  "RFS after CRc, alloHCT time-dependent", "Surv(tstart, tstop, ev)", "rfs_td", TRUE,  cc_n(rfs_dat),    "events")
+
+surv_models <- pmap(surv_specs, function(endpoint, lhs, data, td, n_pat, event_word) {
+  map(c(TRUE, FALSE), function(tp) list(endpoint = endpoint, event_word = event_word, tp53 = tp, td = td,
+                                         m = fit_model(lhs, get(data), tp, td)))
+}) %>% flatten()
+
+surv_term_labels <- c(
+  "biology_refSTM-only" = "STM-only vs sAML/AML-MRC",
+  "ecog_bin>=2"         = "ECOG 2+ vs 0-1",
+  "age10"               = "Age (per 10 years)",
+  "sexm"                = "Male vs female",
+  "treatmentCPX-351"    = "CPX-351 vs DA-based",
+  "TP53"                = "TP53 mutated vs wild type",
+  "transplant"          = "AlloHCT (time-dependent)")
+
+surv_hr <- map_dfr(surv_models, function(x) {
+  tidy_for_forest(x$m) %>%
+    mutate(endpoint = x$endpoint, model = ifelse(x$tp53, "With TP53", "Without TP53"),
+           events = x$m$nevent, event_word = x$event_word)
+}) %>%
+  left_join(surv_specs %>% select(endpoint, n_pat), by = "endpoint") %>%
+  mutate(label = factor(surv_term_labels[term], levels = rev(surv_term_labels)),
+         model = factor(model, levels = c("With TP53", "Without TP53")),
+         sig = p.value < 0.05,
+         endpoint = factor(endpoint, levels = surv_specs$endpoint))
+
+surv_facets <- surv_hr %>% group_by(endpoint) %>%
+  summarise(lab = sprintf("%s\n(n = %d, %d %s)", first(endpoint), first(n_pat), first(events), first(event_word)),
+            .groups = "drop")
+surv_hr <- surv_hr %>% left_join(surv_facets, by = "endpoint") %>%
+  mutate(lab = factor(lab, levels = surv_facets$lab[order(surv_facets$endpoint)]))
+
+col_model <- c("With TP53" = "#2B4C7E", "Without TP53" = "#8E6BB8")
+dodge_s <- position_dodge(width = 0.55, reverse = TRUE)
+bio_s <- surv_hr %>% filter(term == "biology_refSTM-only") %>%
+  mutate(txt = sprintf("%.2f (%.2f-%.2f)", estimate, conf.low, conf.high))
+
+p_surv_forest <- ggplot(surv_hr, aes(estimate, label, colour = model)) +
+  geom_vline(xintercept = 1, colour = "grey60", linewidth = 0.4) +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high), width = 0, linewidth = 0.6,
+                position = dodge_s, orientation = "y") +
+  geom_point(aes(shape = sig), size = 2.6, stroke = 0.9, fill = "white", position = dodge_s) +
+  geom_text(data = bio_s, aes(x = pmax(conf.high, 1.08), label = txt, group = model), position = dodge_s,
+            hjust = -0.12, size = 3.0, colour = "grey20", show.legend = FALSE) +
+  facet_wrap(~ lab, ncol = 2) +
+  scale_x_log10(breaks = c(0.1, 0.2, 0.5, 1, 2, 5, 10), labels = c("0.1", "0.2", "0.5", "1", "2", "5", "10")) +
+  coord_cartesian(xlim = c(0.1, 25), clip = "off") +
+  scale_colour_manual(values = col_model, name = NULL) +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 21), labels = c(`TRUE` = "p < 0.05", `FALSE` = "n.s."),
+                     name = NULL, breaks = c("TRUE", "FALSE")) +
+  labs(x = "Adjusted hazard ratio (95% CI, log scale); HR < 1 = lower hazard", y = NULL,
+       caption = paste("Cox regression; covariates: biology group, ECOG, age, sex, induction therapy, and TP53 where shown.",
+                       "Right column: allogeneic HCT added as a time-dependent covariate (untransplanted until the transplant date).",
+                       "RFS: patients achieving CRc after induction. Filled points = p < 0.05; values printed for the biology group.",
+                       sep = "\n")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", legend.justification = "left",
+        plot.title.position = "plot", plot.caption.position = "plot",
+        plot.caption = element_text(hjust = 0, colour = "grey35", size = 9),
+        strip.text = element_text(face = "bold", hjust = 0),
+        panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+        panel.grid.major.x = element_line(colour = "grey90", linewidth = 0.3),
+        panel.spacing.x = unit(1.6, "lines"), panel.spacing.y = unit(1.2, "lines"),
+        plot.background = element_rect(fill = "white", colour = NA))
+
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/survival_forest_tp53.png", p_surv_forest, width = 11, height = 9, dpi = 300)
+ggsave("figures/survival_forest_tp53.pdf", p_surv_forest, width = 11, height = 9)
+p_surv_forest
+```
+
+```{r}
+#| label: surv-forest-tp53-table
+#| tbl-cap: "Adjusted hazard ratios (95% CI) for all terms in the eight survival models"
+surv_hr %>%
+  transmute(Term = label, col = paste(endpoint, model, sep = " | "),
+            val = sprintf("%.2f (%.2f-%.2f)%s", estimate, conf.low, conf.high,
+                          ifelse(p.value < 0.001, ", p<0.001", sprintf(", p=%.3f", p.value)))) %>%
+  pivot_wider(names_from = col, values_from = val) %>%
+  arrange(desc(Term)) %>%
+  mutate(across(-Term, ~ replace_na(.x, "-"))) %>%
+  gt() %>%
+  tab_header(title = "Survival models: abstract covariate set, with and without TP53") %>%
+  tab_spanner_delim(delim = " | ")
+```
+
+```{r}
+#| label: surv-forest-tp53-diagnostics
+#| tbl-cap: "Model diagnostics: events per model term and proportional-hazards tests (cox.zph)"
+map_dfr(surv_models, function(x) {
+  z <- cox.zph(x$m)$table
+  tibble(Endpoint = x$endpoint, Model = ifelse(x$tp53, "With TP53", "Without TP53"),
+         Events = x$m$nevent, `Events per term` = round(x$m$nevent / length(coef(x$m)), 1),
+         `PH test, biology term` = fmt_p(z["biology_ref", "p"]), `PH test, global` = fmt_p(z["GLOBAL", "p"]))
+}) %>%
+  gt() %>% tab_header(title = "Survival model diagnostics")
+```
+
+::: {.callout-note}
+## How transplant timing enters the RFS models
+RFS runs from CR, but the transplant date is recorded from diagnosis and no CR
+date exists. Of the `r sum(!is.na(rfs_dat$hct_rfs))` patients whose CR1
+transplant falls within RFS follow-up, the diagnosis-to-CR interval is recovered
+exactly for `r sum(!is.na(rfs_dat$hct_rfs) & rfs_dat$d_exact)` (no relapse, so
+OS and RFS end on the same date). For the remaining
+`r sum(!is.na(rfs_dat$hct_rfs) & !rfs_dat$d_exact)`, who relapsed after
+transplant, the median interval (`r sprintf("%.2f", d_median)` months) is used.
+The OS models need no such step, because OS and the transplant date share the
+diagnosis clock.
+:::
+
+```{r}
+#| label: multivariable-summary
+#| tbl-cap: "Adjusted STM-only associations across endpoints"
+bind_rows(
+  extract_or(glm_crc_bio_adj, "biology_refSTM-only", "CRc after induction (logistic)", "STM-only vs sAML/AML-MRC") %>%
+    transmute(Endpoint = "CRc after induction", Analysis, Contrast,
+              Estimate = `OR (95% CI)`, `p-value`, N, Events = NA_integer_),
+  extract_or(glm_cr_bio_adj, "biology_refSTM-only", "Best CR (logistic)", "STM-only vs sAML/AML-MRC") %>%
+    transmute(Endpoint = "Best CR (any time)", Analysis, Contrast,
+              Estimate = `OR (95% CI)`, `p-value`, N, Events = NA_integer_),
+  extract_hr(cox_os_bio_adj, "biology_refSTM-only", "OS (Cox)", "STM-only vs sAML/AML-MRC") %>%
+    transmute(Endpoint = "OS", Analysis, Contrast,
+              Estimate = `HR (95% CI)`, `p-value`, N, Events),
+  extract_hr(cox_rfs_bio_adj, "biology_refSTM-only", "RFS (Cox)", "STM-only vs sAML/AML-MRC") %>%
+    transmute(Endpoint = "RFS (CRc cohort)", Analysis, Contrast,
+              Estimate = `HR (95% CI)`, `p-value`, N, Events)
+) %>%
+  gt() %>%
+  tab_header(title = "STM-only effect estimates (adjusted)")
+```
+
+# 5. Cumulative incidence of relapse (CIR)
+
+Among patients achieving CRc after induction, relapse and death in remission
+(NRM) are competing events. The cumulative incidence of relapse is therefore
+estimated with a competing-risk approach (Gray's test for the group
+comparison), and the subdistribution hazard of relapse for STM-only biology is
+estimated with a Fine-Gray model. With 38 relapse events, the Fine-Gray model
+is kept to five covariates (sex and diagnosis era omitted) to limit
+overfitting.
+
+```{r}
+#| label: cir-cuminc
+#| fig-cap: "Cumulative incidence of relapse and non-relapse mortality by biological group"
+#| fig-height: 7
+ci_fit_biology <- tidycmprsk::cuminc(
+  Surv(rfs_time, factor(cr_event)) ~ disease_group, data = df_cr
+)
+
+cat("Gray's test for equality of cumulative incidence across biology groups:\n")
+print(glance(ci_fit_biology))
+
+cat("\nCumulative incidence estimates at 12 and 24 months:\n")
+print(tidy(ci_fit_biology, times = c(12, 24)) %>%
+        select(outcome, strata, time, estimate, conf.low, conf.high))
+
+# ggcuminc() maps colour to STRATA (biology group) and linetype to OUTCOME.
+# Naming the colour scale "1"/"2" therefore matches nothing and silently
+# collapses every curve to grey; colour must be keyed to the group levels.
+ggcuminc(ci_fit_biology, outcome = c("1", "2")) +
+  scale_color_manual(values = colors_biology) +
+  scale_fill_manual(values = colors_biology) +
+  scale_linetype_discrete(labels = c("Relapse", "NRM")) +
+  labs(title = "Cumulative incidence of relapse and NRM after CRc",
+       subtitle = "By biological group; time from CR, CRc-after-induction cohort",
+       x = "Time from CR (months)", y = "Cumulative incidence",
+       color = "Biology group", fill = "Biology group", linetype = "Event") +
+  theme_bw(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: cir-finegray
+#| tbl-cap: "Fine-Gray subdistribution hazard model for relapse (event of interest = relapse)"
+# tidycmprsk::crr targets the first non-censoring level of the event factor.
+# cr_event coded 0 = censor, 1 = relapse, 2 = NRM -> relapse is the modelled event.
+fg_cir <- tidycmprsk::crr(
+  Surv(rfs_time, factor(cr_event)) ~ biology_ref + treatment + age + ecog_bin + TP53,
+  data = df_cr
+)
+
+tbl_regression(fg_cir, exponentiate = TRUE,
+  label = list(biology_ref ~ "STM-only vs sAML/AML-MRC", treatment ~ "Treatment",
+               age ~ "Age, years", ecog_bin ~ "ECOG PS", TP53 ~ "TP53 mutation")) %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+
+# fg_cir$tidy is on the log scale; exponentiate for the inline text.
+fg_bio <- fg_cir$tidy %>% filter(term == "biology_refSTM-only")
+fg_txt <- sprintf("subdistribution HR %.2f (%.2f-%.2f), %s",
+                  exp(fg_bio$estimate), exp(fg_bio$conf.low),
+                  exp(fg_bio$conf.high), p_txt(fg_bio$p.value))
+
+# Fallback if tidycmprsk::crr + tbl_regression is unavailable:
+#   cov <- model.matrix(~ biology_ref + treatment + age + ecog_bin + TP53, df_cr)[, -1]
+#   fg  <- cmprsk::crr(df_cr$rfs_time, df_cr$cr_event, cov1 = cov, failcode = 1, cencode = 0)
+#   summary(fg)
+```
+
+# 6. Allogeneic transplantation
+
+Transplant is a major effect modifier of post-induction outcome and a likely
+mediator of any biology-driven survival difference. This section quantifies
+transplant use and then isolates its contribution using three complementary
+views: transplant-censored survival, transplant as a time-dependent covariate,
+and the cumulative incidence of transplant (with pre-transplant death as the
+competing event).
+
+## 6.1 Transplant rates
+
+```{r}
+#| label: allo-rates
+#| tbl-cap: "Allogeneic transplant rates by biological group"
+df %>%
+  select(disease_group, alloHCT, allo_HCT_in_CR1) %>%
+  tbl_summary(
+    by = disease_group,
+    statistic = list(all_categorical() ~ "{n} ({p}%)"),
+    missing = "ifany",
+    label = list(alloHCT ~ "Allogeneic HCT (ever)",
+                 allo_HCT_in_CR1 ~ "Allogeneic HCT in CR1")
+  ) %>%
+  add_p() %>%
+  add_overall() %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+## 6.2 Cumulative incidence of transplant
+
+```{r}
+#| label: allo-cuminc
+#| fig-cap: "Cumulative incidence of allogeneic transplant by biological group, with pre-transplant death as the competing event"
+#| fig-height: 7
+df_ci_allo <- df %>%
+  mutate(
+    allo_ci_time = case_when(
+      allo_yn & !is.na(time_to_allo) & time_to_allo > 0 & time_to_allo <= os_time ~ time_to_allo,
+      TRUE ~ os_time
+    ),
+    # 1 = transplant, 2 = death before transplant, 0 = alive & untransplanted (censor)
+    allo_ci_event = case_when(
+      allo_yn & !is.na(time_to_allo) & time_to_allo > 0 & time_to_allo <= os_time ~ 1L,
+      os_stat == 1 ~ 2L,
+      TRUE ~ 0L
+    )
+  )
+
+cat("Transplant competing-risk event distribution:\n")
+print(table(df_ci_allo$disease_group, df_ci_allo$allo_ci_event,
+            dnn = c("Biology group", "Event (0=censor, 1=HCT, 2=death pre-HCT)")))
+
+ci_allo <- tidycmprsk::cuminc(
+  Surv(allo_ci_time, factor(allo_ci_event)) ~ disease_group, data = df_ci_allo
+)
+
+cat("\nGray's test (transplant incidence across biology groups):\n")
+print(glance(ci_allo))
+
+# Single outcome: colour maps to strata, so the group-keyed scale is correct.
+ggcuminc(ci_allo, outcome = "1") +
+  scale_color_manual(values = colors_biology) +
+  scale_fill_manual(values = colors_biology) +
+  labs(title = "Cumulative incidence of allogeneic transplant",
+       subtitle = "By biological group; pre-transplant death treated as competing risk",
+       x = "Time from diagnosis (months)", y = "Cumulative incidence of HCT",
+       color = "Biology group", fill = "Biology group") +
+  theme_bw(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+## 6.3 Transplant-censored overall survival
+
+Censoring OS at the time of transplant removes the post-transplant survival
+contribution, giving a view of outcome attributable to induction and
+consolidation up to (but not including) transplant.
+
+```{r}
+#| label: allo-censored-os
+#| fig-cap: "Transplant-censored overall survival by biological group"
+#| fig-height: 7
+df_allo_cens <- df %>%
+  mutate(
+    censored_at_hct = allo_yn & !is.na(time_to_allo) &
+      time_to_allo > 0 & time_to_allo < os_time,
+    os_time_cens = ifelse(censored_at_hct, time_to_allo, os_time),
+    os_stat_cens = ifelse(censored_at_hct, 0L, os_stat)
+  )
+
+fit_os_cens <- survfit(Surv(os_time_cens, os_stat_cens) ~ disease_group,
+                       data = df_allo_cens)
+
+ggsurvplot(
+  fit_os_cens, data = df_allo_cens,
+  pval = TRUE, conf.int = TRUE, risk.table = TRUE, risk.table.height = 0.25,
+  palette = unname(colors_biology[levels(df$disease_group)]),
+  legend.labs = levels(df$disease_group), legend.title = "Biology group",
+  xlab = "Time from diagnosis (months)",
+  ylab = "Transplant-censored survival probability",
+  title = "Transplant-censored OS by biological group",
+  ggtheme = theme_bw(base_size = 13)
+)
+
+cox_os_cens <- coxph(
+  Surv(os_time_cens, os_stat_cens) ~ biology_ref + treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = df_allo_cens
+)
+
+extract_hr(cox_os_cens, "biology_refSTM-only",
+           "Transplant-censored OS", "STM-only vs sAML/AML-MRC") %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "Transplant-censored OS association")
+```
+
+## 6.4 Transplant as a time-dependent covariate
+
+A landmark-free Mantel-Byar approach models transplant as a time-dependent
+covariate, avoiding the immortal-time bias that affects naive
+transplanted-versus-not comparisons.
+
+```{r}
+#| label: allo-time-dependent
+#| tbl-cap: "Cox model with transplant as a time-dependent covariate"
+df_td <- df %>%
+  mutate(
+    .row = row_number(),
+    allo_time_use = ifelse(
+      allo_yn & !is.na(time_to_allo) & time_to_allo > 0 & time_to_allo < os_time,
+      time_to_allo, NA_real_
+    )
+  )
+
+tmg <- tmerge(df_td, df_td, id = .row,
+              death = event(os_time, os_stat),
+              transplant = tdc(allo_time_use))
+
+# Covariate set kept identical to the primary OS model (treatment included), so
+# the biology HR here is directly comparable with the other OS estimates.
+cox_td <- coxph(
+  Surv(tstart, tstop, death) ~ biology_ref + transplant + treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = tmg
+)
+
+tbl_regression(cox_td, exponentiate = TRUE,
+  label = list(biology_ref ~ "STM-only vs sAML/AML-MRC",
+               transplant ~ "Allogeneic HCT (time-dependent)",
+               treatment ~ "Induction treatment",
+               age ~ "Age, years", sex ~ "Sex", ecog_bin ~ "ECOG PS",
+               TP53 ~ "TP53 mutation", diagnosis_era ~ "Diagnosis era")) %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+::: {.callout-note}
+If the biology HR moves toward the null when transplant is censored (6.3) or
+modelled as time-dependent (6.4), this is consistent with transplant access
+partly mediating the survival difference. If the biology HR is stable, the
+difference is more likely intrinsic to disease biology.
+:::
+
+# 7. Biology: mutational patterns
+
+This section characterises the genetic differences between the two groups, which
+underpin the outcome contrast. Note that several STM genes carry substantial
+missingness; frequencies are reported as mutated / tested.
+
+## 7.1 Mutation frequencies
+
+```{r}
+#| label: mutation-landscape
+#| tbl-cap: "Mutation frequencies by biological group"
+# NPM1 is omitted: an NPM1 mutation is a class-defining abnormality that
+# excludes AML-MR, so it is 0 in every patient of this cohort.
+mutation_vars <- c(stm_icc, "TP53", "FLT3_ITD", "FLT3_TKD", "IDH1", "IDH2")
+
+mutation_long <- df %>%
+  select(disease_group, all_of(mutation_vars)) %>%
+  pivot_longer(all_of(mutation_vars), names_to = "Gene", values_to = "Status") %>%
+  group_by(disease_group, Gene) %>%
+  summarise(n_mut = sum(Status == 1, na.rm = TRUE),
+            n_tested = sum(!is.na(Status)),
+            pct_mut = if_else(n_tested > 0, 100 * n_mut / n_tested, NA_real_),
+            .groups = "drop")
+
+mutation_long %>%
+  mutate(Frequency = if_else(n_tested > 0,
+    paste0(n_mut, "/", n_tested, " (", round(pct_mut, 1), "%)"), "not tested")) %>%
+  select(Gene, disease_group, Frequency) %>%
+  pivot_wider(names_from = disease_group, values_from = Frequency) %>%
+  gt() %>%
+  tab_header(title = "Mutation frequencies by biology group")
+```
+
+```{r}
+#| label: mutation-frequency-plot
+#| fig-cap: "Mutation frequencies by biological group, ranked by the absolute between-group difference. Full colour and * mark p < 0.05."
+#| fig-width: 10
+#| fig-height: 7
+# p-value by the same rule gtsummary::add_p() applies in the tables (chi-square
+# without continuity correction; Fisher's exact test if any expected count < 5),
+# so the figures agree with the tables and the abstract. NA = not tested and is
+# dropped from the denominator.
+group_p <- function(x, g) {
+  ok <- !is.na(x)
+  t  <- table(droplevels(g[ok]), factor(x[ok], levels = c(FALSE, TRUE)))
+  if (nrow(t) < 2 || any(colSums(t) == 0)) return(NA_real_)
+  cs <- suppressWarnings(chisq.test(t, correct = FALSE))
+  if (min(cs$expected) < 5) fisher.test(t)$p.value else cs$p.value
+}
+
+# One row per item: frequency in each group and the test p-value.
+freq_by_group <- function(flags) {
+  imap_dfr(flags, function(x, item) {
+    s <- x[df$disease_group == "STM-only"]
+    m <- x[df$disease_group == "sAML/AML-MRC"]
+    tibble(item = item,
+           pct_stm = 100 * mean(s, na.rm = TRUE), n_stm = sum(s, na.rm = TRUE), N_stm = sum(!is.na(s)),
+           pct_mrc = 100 * mean(m, na.rm = TRUE), n_mrc = sum(m, na.rm = TRUE), N_mrc = sum(!is.na(m)),
+           p = group_p(x, df$disease_group))
+  })
+}
+
+# Paired horizontal bars ranked by |difference|; significance is encoded three
+# ways (opacity, bold label with *, and the printed p-value), never colour alone.
+ranked_freq_plot <- function(tab, title, caption) {
+  tab <- tab %>%
+    mutate(diff = pct_stm - pct_mrc,
+           sig  = !is.na(p) & p < 0.05,
+           side = sprintf("%+.1f pp,  %s", diff,
+                          ifelse(is.na(p), "p n/a", ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p)))))
+  ord <- tab$item[order(abs(tab$diff))]               # first level = bottom row
+  tab <- tab %>% mutate(item = factor(item, levels = ord))
+  long <- tab %>%
+    select(item, sig, pct_stm, pct_mrc) %>%
+    pivot_longer(c(pct_stm, pct_mrc), names_to = "grp", values_to = "pct") %>%
+    mutate(grp = factor(ifelse(grp == "pct_stm", "STM-only", "sAML/AML-MRC"),
+                        levels = c("STM-only", "sAML/AML-MRC")))
+  xmax <- max(long$pct) * 1.05
+  sig_ord <- tab$sig[match(ord, as.character(tab$item))]
+  ggplot(long, aes(pct, item, fill = grp, alpha = sig)) +
+    geom_col(position = position_dodge(width = 0.8, reverse = TRUE), width = 0.72) +
+    geom_text(data = tab, aes(x = xmax * 1.02, y = item, label = side), inherit.aes = FALSE,
+              hjust = 0, size = 3.3, colour = "grey25") +
+    scale_fill_manual(values = colors_biology, name = NULL) +
+    scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.35), guide = "none") +
+    scale_y_discrete(labels = function(x) ifelse(sig_ord, paste0(x, " *"), x)) +
+    scale_x_continuous(labels = scales::label_percent(scale = 1), expand = expansion(mult = c(0, 0))) +
+    coord_cartesian(xlim = c(0, xmax), clip = "off") +
+    labs(title = title, x = "Patients with mutation", y = NULL, caption = caption) +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "top", legend.justification = "left",
+          plot.title.position = "plot", plot.caption.position = "plot",
+          plot.caption = element_text(hjust = 0, colour = "grey35", size = 9),
+          panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+          panel.grid.major.x = element_line(colour = "grey90", linewidth = 0.3),
+          axis.text.y = element_text(face = ifelse(sig_ord, "bold", "plain"), colour = "grey15"),
+          plot.margin = margin(5, 150, 5, 5),
+          plot.background = element_rect(fill = "white", colour = NA))
+}
+
+gene_labels <- c(setNames(stm_icc, stm_icc), TP53 = "TP53", FLT3_ITD = "FLT3-ITD",
+                 FLT3_TKD = "FLT3-TKD", IDH1 = "IDH1", IDH2 = "IDH2")
+gene_flags <- setNames(lapply(mutation_vars, function(g) df[[g]] == 1), gene_labels[mutation_vars])
+gene_freq  <- freq_by_group(gene_flags)
+
+p_mut_genes <- ranked_freq_plot(
+  gene_freq, "Mutation frequency by gene",
+  paste("Ranked by absolute difference (STM-only minus sAML/AML-MRC, percentage points).",
+        "Denominator = patients tested for each gene. Full colour and * = p < 0.05",
+        "(chi-square without continuity correction, or Fisher's exact test if an expected count < 5; unadjusted).",
+        sep = "\n"))
+
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/mutation_frequency_by_gene.png", p_mut_genes, width = 10, height = 7, dpi = 300)
+ggsave("figures/mutation_frequency_by_gene.pdf", p_mut_genes, width = 10, height = 7)
+p_mut_genes
+```
+
+Because every STM-only patient carries at least one STM by definition, the
+group differences in the nine STM genes are partly definitional. The
+differences in TP53, FLT3 and IDH1/2 are not.
+
+## 7.2 Functional mutation groups
+
+```{r}
+#| label: functional-groups
+#| tbl-cap: "Functional mutation groups by biological group"
+df %>%
+  transmute(
+    disease_group,
+    `Spliceosome` = factor(has_spliceosome, levels = c(0, 1), labels = c("No", "Yes")),
+    `Chromatin/epigenetic` = factor(has_chromatin_epi, levels = c(0, 1), labels = c("No", "Yes")),
+    `FLT3 (ITD or TKD)` = factor(has_flt3, levels = c(0, 1), labels = c("No", "Yes")),
+    `IDH1/2` = factor(has_idh, levels = c(0, 1), labels = c("No", "Yes")),
+    `TP53` = factor(replace_na(TP53, 0), levels = c(0, 1), labels = c("No", "Yes")),
+    `No. STMs` = n_stm_cat
+  ) %>%
+  tbl_summary(
+    by = disease_group,
+    statistic = list(all_categorical() ~ "{n} ({p}%)"),
+    missing = "no"
+  ) %>%
+  add_p() %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+```{r}
+#| label: functional-groups-plot
+#| fig-cap: "Functional mutation groups by biological group, ranked by the absolute between-group difference. Full colour and * mark p < 0.05."
+#| fig-width: 10
+#| fig-height: 4.6
+group_flags <- list(
+  "Spliceosome"           = df$has_spliceosome == 1,
+  "Chromatin/epigenetic"  = df$has_chromatin_epi == 1,
+  "FLT3 (ITD or TKD)"     = df$has_flt3 == 1,
+  "IDH1/2"                = df$has_idh == 1,
+  "TP53"                  = replace_na(df$TP53 == 1, FALSE),
+  "2+ STMs"                = df$n_stm >= 2
+)
+
+p_mut_groups <- ranked_freq_plot(
+  freq_by_group(group_flags), "Mutation frequency by functional group",
+  paste("Ranked by absolute difference (STM-only minus sAML/AML-MRC, percentage points).",
+        "Denominator = all patients; untested loci counted as wild type (as in the table above).",
+        "Full colour and * = p < 0.05 (same test as the table; unadjusted).",
+        sep = "\n"))
+
+dir.create("figures", showWarnings = FALSE)
+ggsave("figures/mutation_frequency_by_group.png", p_mut_groups, width = 10, height = 4.6, dpi = 300)
+ggsave("figures/mutation_frequency_by_group.pdf", p_mut_groups, width = 10, height = 4.6)
+p_mut_groups
+```
+
+## 7.3 Secondary-type mutation burden
+
+```{r}
+#| label: stm-burden-plot
+#| fig-cap: "Distribution of secondary-type mutation count by biological group"
+#| fig-height: 5
+df %>%
+  count(disease_group, n_stm_cat) %>%
+  group_by(disease_group) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  ggplot(aes(x = n_stm_cat, y = pct, fill = disease_group)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(aes(label = n), position = position_dodge(width = 0.8),
+            vjust = -0.4, size = 3) +
+  scale_fill_manual(values = colors_biology) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Secondary-type mutation burden",
+       x = "Number of STMs", y = "Patients (%)", fill = "Biology group") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+## 7.4 ELN 2022 risk distribution
+
+```{r}
+#| label: eln-distribution
+#| fig-cap: "ELN 2022 risk distribution by biological group"
+#| fig-height: 5
+df %>%
+  filter(!is.na(ELNRisk22)) %>%
+  count(disease_group, ELNRisk22) %>%
+  group_by(disease_group) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  ggplot(aes(x = disease_group, y = pct, fill = ELNRisk22)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = ifelse(pct >= 4, n, "")),
+            position = position_stack(vjust = 0.5), size = 3, color = "white") +
+  labs(title = "ELN 2022 risk by biological group",
+       x = NULL, y = "Patients (%)", fill = "ELN 2022 risk") +
+  theme_bw(base_size = 12)
+```
+
+## 7.5 Co-occurrence of secondary-type mutations (exploratory)
+
+```{r}
+#| label: stm-cooccurrence
+#| fig-cap: "Pairwise co-occurrence of secondary-type mutations within the STM-only group"
+#| fig-height: 7
+stm_mat <- df %>%
+  filter(disease_group == "STM-only") %>%
+  select(all_of(stm_icc)) %>%
+  mutate(across(everything(), ~ replace_na(as.integer(. == 1), 0L))) %>%
+  as.matrix()
+
+co <- crossprod(stm_mat)            # off-diagonal = co-occurrence; diagonal = totals
+co_long <- as_tibble(as.table(co), .name_repair = "minimal")
+names(co_long) <- c("Gene1", "Gene2", "n")
+
+ggplot(co_long, aes(x = Gene1, y = Gene2, fill = n)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = n), size = 3) +
+  scale_fill_gradient(low = "#F7FCFD", high = "#1B9E77") +
+  labs(title = "STM co-occurrence within STM-only AML-MR",
+       subtitle = "Diagonal = total mutated; off-diagonal = co-mutated patients",
+       x = NULL, y = NULL, fill = "Patients") +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+```
+
+# 8. Biology-informed substrata (Supplementary)
+
+These analyses check whether the STM-only signal is uniform or driven by
+particular sAML/AML-MRC subtypes or STM-only mutational subsets. They are intended as
+supplementary material.
+
+## 8.1 sAML/AML-MRC by route: antecedent MDS versus MR cytogenetics
+
+```{r}
+#| label: biology-detail-km
+#| fig-cap: "(Supplementary) Overall survival by detailed biological stratum"
+#| fig-height: 8
+# Patients without a recorded qualifying criterion are too few for a stratum.
+df_detail <- df %>%
+  filter(!is.na(biology_detail),
+         biology_detail != "sAML/AML-MRC, no qualifying criterion recorded") %>%
+  droplevels()
+
+fit_os_detail <- survfit(Surv(os_time, os_stat) ~ biology_detail, data = df_detail)
+
+cat("Median OS by detailed biological stratum:\n")
+print(surv_median(fit_os_detail))
+
+ggsurvplot(
+  fit_os_detail, data = df_detail,
+  pval = TRUE, pval.method = TRUE, conf.int = FALSE,
+  risk.table = TRUE, risk.table.height = 0.30, surv.median.line = "hv",
+  legend.title = "Biology stratum",
+  xlab = "Time from diagnosis (months)", ylab = "Overall survival probability",
+  title = "OS by detailed biological stratum",
+  ggtheme = theme_bw(base_size = 12)
+)
+```
+
+```{r}
+#| label: biology-detail-cox
+#| tbl-cap: "(Supplementary) Adjusted OS using detailed biological strata"
+df_detail <- df_detail %>%
+  mutate(biology_detail_ref = relevel(biology_detail, ref = "sAML (antecedent MDS/MDS-MPN)"))
+
+cox_os_detail <- coxph(
+  Surv(os_time, os_stat) ~ biology_detail_ref + treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = df_detail
+)
+
+tbl_regression(cox_os_detail, exponentiate = TRUE,
+  label = list(biology_detail_ref ~ "Detailed biological stratum",
+               treatment ~ "Treatment", age ~ "Age, years", sex ~ "Sex",
+               ecog_bin ~ "ECOG PS", TP53 ~ "TP53 mutation",
+               diagnosis_era ~ "Diagnosis era")) %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+```
+
+## 8.2 Within STM-only: mutational subsets
+
+```{r}
+#| label: stm-internal-km
+#| fig-cap: "(Supplementary) OS within STM-only AML-MR by mutational subset"
+#| fig-height: 6
+df_stm2 <- df %>%
+  filter(disease_group == "STM-only") %>%
+  mutate(spliceosome_grp = factor(has_spliceosome, levels = c(0, 1),
+                                  labels = c("No spliceosome", "Spliceosome+"))) %>%
+  droplevels()
+
+fit_stm_splice <- survfit(Surv(os_time, os_stat) ~ spliceosome_grp, data = df_stm2)
+ggsurvplot(
+  fit_stm_splice, data = df_stm2, pval = TRUE, conf.int = FALSE,
+  risk.table = TRUE, risk.table.height = 0.25,
+  xlab = "Time from diagnosis (months)", ylab = "Overall survival probability",
+  title = "STM-only OS by spliceosome status",
+  ggtheme = theme_bw(base_size = 12)
+)
+
+fit_stm_nstm <- survfit(Surv(os_time, os_stat) ~ n_stm_cat, data = df_stm2)
+ggsurvplot(
+  fit_stm_nstm, data = df_stm2, pval = TRUE, conf.int = FALSE,
+  risk.table = TRUE, risk.table.height = 0.25,
+  legend.title = "No. STMs",
+  xlab = "Time from diagnosis (months)", ylab = "Overall survival probability",
+  title = "STM-only OS by STM burden",
+  ggtheme = theme_bw(base_size = 12)
+)
+```
+
+# 9. Treatment-stratified outcome (Supplementary — hold for revision)
+
+Treatment is not the primary exposure here. These analyses are retained for a
+potential reviewer request but are deliberately held back from the main
+narrative: (i) the biology contrast within each treatment stratum, (ii) the
+treatment contrast within each biology stratum, (iii) a formal biology-by-
+treatment interaction, and (iv) the four-arm KM.
+
+## 9.1 Biology contrast within treatment strata
+
+```{r}
+#| label: biology-within-treatment
+#| tbl-cap: "(Supplementary) OS association of sAML/AML-MRC vs STM-only within treatment strata"
+bind_rows(
+  run_biology_os_within_treatment(df, "DA-based"),
+  run_biology_os_within_treatment(df, "CPX-351")
+) %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "Biology contrast within treatment strata")
+```
+
+## 9.2 Treatment contrast within biology strata
+
+```{r}
+#| label: treatment-within-biology
+#| tbl-cap: "(Supplementary) OS association of CPX-351 vs DA-based within biology strata"
+bind_rows(
+  run_treatment_os_within_biology(df, "STM-only"),
+  run_treatment_os_within_biology(df, "sAML/AML-MRC")
+) %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "Treatment contrast within biology strata")
+```
+
+## 9.3 Biology-by-treatment interaction
+
+```{r}
+#| label: treatment-biology-interaction
+#| tbl-cap: "(Supplementary) Cox model with biology-by-treatment interaction"
+cox_os_interaction <- coxph(
+  Surv(os_time, os_stat) ~ disease_group * treatment + age + sex +
+    ecog_bin + TP53 + diagnosis_era,
+  data = df
+)
+
+tbl_regression(cox_os_interaction, exponentiate = TRUE,
+  label = list(disease_group ~ "sAML/AML-MRC vs STM-only",
+               treatment ~ "CPX-351 vs DA-based",
+               `disease_group:treatment` ~ "Biology x treatment interaction",
+               age ~ "Age, years", sex ~ "Sex", ecog_bin ~ "ECOG PS",
+               TP53 ~ "TP53 mutation", diagnosis_era ~ "Diagnosis era")) %>%
+  bold_p(t = 0.05) %>%
+  bold_labels()
+
+cat("Sequential analysis of deviance for the interaction model:\n")
+print(anova(cox_os_interaction))
+```
+
+## 9.4 Four-arm overall survival
+
+```{r}
+#| label: four-arm-biology-km
+#| fig-cap: "(Supplementary) Overall survival by biological group and treatment"
+#| fig-height: 8
+fit_os_four <- survfit(Surv(os_time, os_stat) ~ study_arm, data = df)
+
+ggsurvplot(
+  fit_os_four, data = df,
+  pval = TRUE, pval.method = TRUE, conf.int = FALSE,
+  risk.table = TRUE, risk.table.height = 0.30, surv.median.line = "hv",
+  palette = unname(colors_arm[levels(df$study_arm)]),
+  legend.labs = c("CPX-351 / STM-only", "DA-based / STM-only",
+                  "CPX-351 / sAML/AML-MRC", "DA-based / sAML/AML-MRC"),
+  legend.title = "Biology / treatment",
+  xlab = "Time from diagnosis (months)", ylab = "Overall survival probability",
+  title = "OS by biology and treatment strata",
+  ggtheme = theme_bw(base_size = 13)
+)
+```
+
+# 10. Sensitivity analysis: RUNX1 as a defining mutation
+
+RUNX1 is an ICC secondary-type mutation but is not in the strict WHO 2022 STM
+list. The primary concern is that STM-only patients defined by RUNX1 alone may
+behave differently. The main sensitivity analysis therefore re-runs the OS
+contrast after removing RUNX1-only patients from the STM-only group; additional
+sensitivity strata are included for completeness.
+
+```{r}
+#| label: sensitivity-os-biology
+#| tbl-cap: "Sensitivity analyses for the OS biology contrast"
+df_strict_who <- df %>%
+  filter(!(disease_group == "STM-only" & runx1_only == TRUE)) %>%
+  droplevels()
+
+# runx1_only counts untested WHO STM loci as wild type, so a "RUNX1-only"
+# patient may carry an untested WHO STM. The exclusion below is therefore an
+# upper bound on the number of truly RUNX1-only patients.
+runx1_only_pts <- df %>% filter(disease_group == "STM-only", runx1_only %in% TRUE)
+n_runx1_only <- nrow(runx1_only_pts)
+n_runx1_only_full <- sum(rowSums(is.na(runx1_only_pts[, stm_who])) == 0)
+
+cat("RUNX1-only STM-only patients excluded in strict-WHO sensitivity:",
+    n_runx1_only, "\n")
+cat("  of these, tested for all eight WHO STMs:", n_runx1_only_full, "\n")
+
+bind_rows(
+  run_biology_os_model(df, "Main cohort"),
+  run_biology_os_model(df_strict_who, "Strict WHO 2022: exclude RUNX1-only"),
+  run_biology_os_model(df %>% filter(TP53 == 0), "TP53-wildtype"),
+  run_biology_os_model(df %>% filter(age >= 60), "Age >=60"),
+  run_biology_os_model(df %>% filter(year_dx >= 2020), "Diagnosis year >=2020")
+) %>%
+  select(Analysis, Contrast, `HR (95% CI)`, `p-value`, N, Events) %>%
+  gt() %>%
+  tab_header(title = "Sensitivity of the STM-only OS association")
+```
+
+::: {.callout-note}
+Only `r n_runx1_only_full` of the `r n_runx1_only` patients classified as
+RUNX1-only were tested for all eight WHO STM genes. The others may carry an
+untested WHO STM and would then qualify as AML-MR under WHO 2022 as well, so
+the strict-WHO analysis excludes more patients than strictly necessary. It is
+therefore a conservative test of the RUNX1 question.
+:::
+
+```{r}
+#| label: sensitivity-km-strict-who
+#| fig-cap: "Overall survival after excluding RUNX1-only STM-only patients"
+#| fig-height: 7
+fit_os_strict <- survfit(Surv(os_time, os_stat) ~ disease_group, data = df_strict_who)
+
+ggsurvplot(
+  fit_os_strict, data = df_strict_who,
+  pval = TRUE, conf.int = TRUE, risk.table = TRUE, risk.table.height = 0.25,
+  palette = unname(colors_biology[levels(df_strict_who$disease_group)]),
+  legend.labs = levels(df_strict_who$disease_group), legend.title = "Biology group",
+  xlab = "Time from diagnosis (months)", ylab = "Overall survival probability",
+  title = "OS excluding RUNX1-only STM-only patients (strict WHO 2022)",
+  ggtheme = theme_bw(base_size = 13)
+)
+```
+
+# Draft discussion
+
+## Key finding
+
+Reframing the study around disease biology surfaces a signal that was secondary
+in the treatment-centred analysis. STM-only AML-MR appears clinically distinct
+from sAML/AML-MRC, with more favourable OS, higher crude CRc and best-CR
+rates, and longer RFS after CRc in the pooled cohort. The OS association persists after
+adjustment for treatment exposure, indicating that the difference is not simply
+a CPX-351-versus-DA artefact.
+
+## Biological interpretation
+
+sAML/AML-MRC captures AML arising after antecedent MDS/MDS-MPN and de novo AML
+with MR-defining cytogenetics, routes likely enriched for clonal complexity and
+cytogenetic instability. By contrast, STM-only AML-MR is defined through a
+mutational phenotype in otherwise de novo AML. The more favourable outcome
+profile is consistent with STM-only AML-MR not being biologically
+interchangeable with sAML/AML-MRC, despite sharing the AML-MR label and the
+uniform ELN 2022 adverse-risk assignment.
+
+## Where the OS difference comes from
+
+The OS advantage is not confined to one phase of the disease course, and it is
+not explained by early deaths or by transplant access.
+
+- **Not early induction death.** Among patients alive at 3 months the HR is
+  unchanged (landmark `r hr_txt(cox_lm)` vs full cohort
+  `r hr_txt(cox_os_bio_adj)`; Section 1.3).
+- **Fewer relapses after CRc.** Among patients achieving CRc after induction,
+  RFS is longer (`r hr_txt(cox_rfs_bio_adj)`), with a lower adjusted
+  subdistribution hazard of relapse (`r fg_txt`). The crude cumulative incidence
+  of non-relapse mortality does not differ significantly (Gray's test
+  `r p_txt(glance(ci_fit_biology)$p.value_2)`).
+- **Longer survival after relapse.** Approximate post-relapse median
+  `r med_txt(fit_pr)` months (`r hr_txt(cox_pr)`; n = `r nrow(df_relapse)`,
+  exploratory; Section 1.4).
+- **Not transplant access.** Transplant rates are similar, and modelling
+  transplant as a time-dependent covariate leaves the biology estimate
+  unchanged (`r hr_txt(cox_td)`).
+
+Biologically this fits a more chemo-sensitive disease with more durable
+remissions and better salvageability, rather than a difference in early
+treatment tolerance.
+
+::: {.callout-warning}
+## Superseded interpretation
+Earlier drafts described the RFS contrast as "muted" and attributed the OS gap
+to phases outside remission. That reading came from the invalid best-CR RFS
+denominator. With RFS correctly restricted to CRc after induction, relapse is
+also reduced in STM-only disease.
+:::
+
+## Role of transplant
+
+The transplant analyses (Section 6) are central to interpretation. If the
+biology HR attenuates under transplant censoring or time-dependent modelling,
+differential transplant access partly mediates the survival gap; if it is
+stable, the difference is more plausibly intrinsic.
+
+## Treatment interpretation
+
+Treatment is a sensitivity layer. The biology signal is evaluated first in the
+pooled cohort with treatment adjustment, then checked for directional
+consistency within DA-based and CPX-351-treated patients, and finally tested for
+interaction. This avoids making the non-significant CPX-351-versus-DA contrast
+the central result.
+
+## Limitations
+
+1. Retrospective design: the biology contrast is prognostic and associative, not causal.
+2. Treatment assignment is non-random and likely reflects age, era, centre preference, fitness, and physician perception of AML-MR biology.
+3. sAML/AML-MRC is heterogeneous (antecedent MDS/MDS-MPN, de novo AML with MR cytogenetics), although OS was similar between the two routes (Section 8.1). Therapy-related AML was excluded as a separate WHO/ICC 2022 category.
+4. NGS panel coverage varied (median 5 of 9 STM genes per patient; BCOR, EZH2, STAG2 and ZRSR2 untested in about half), and testing depth was lower in the STM-only group. Untested loci were counted as wild type, so derived STM frequencies and counts are conservative, and RUNX1-only classification is an upper bound.
+5. RUNX1 is an ICC STM but not a strict WHO 2022 STM; addressed in Section 10.
+6. MR cytogenetics are partly definitional for sAML/AML-MRC, so models adjusting for karyotype may over-adjust the contrast.
+7. Relapse and NRM are inferred from RFS and relapse coding rather than from a separately adjudicated NRM endpoint.
+8. Transplant timing relies on recorded transplant dates; consolidation, MRD, HCT-CI, WBC, LDH, centre effects, and detailed post-remission therapy are not modelled.
+
+# Session info
+
+```{r}
+#| label: session-info
+sessionInfo()
+```
